@@ -163,10 +163,12 @@ Only experiment-specific overrides need to be included. They are passed to
    }
 
 ``upload_script_args`` is an optional mapping of keyword arguments forwarded
-directly to ``slap2_onprem_handling.upload_slap2.upload_session``. Supported
-keys are ``test_upload``, ``force``, ``project``, ``open_bucket``,
-``skip_codeocean_pipeline``, ``no_stim``, ``user_email``,
-``transfer_service_url``, ``dry_run``, ``validate_request``, and ``timeout_s``.
+directly to ``slap2_onprem_handling.upload_slap2.upload_session``. This mapping
+is intentionally open-ended so arguments added by newer supported on-prem
+versions do not require launcher changes. It cannot override the launcher-owned
+``session_path``, ``subject_id``, ``session_datetime``, or
+``upload_transfer_settings`` arguments; unsupported keys are rejected by the
+installed on-prem function when called.
 Use ``dry_run`` for no-network request inspection, or combine ``test_upload``
 with ``validate_request`` to validate against the development service without
 creating a job. The legacy module-level ``user_email`` remains supported, but

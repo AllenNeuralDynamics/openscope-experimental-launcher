@@ -185,11 +185,11 @@ Post-Acquisition Modules
     from the original parameter-pack directory. Partial settings are merged over
     packaged defaults and can configure generic Code Ocean capsule/pipeline
     ``run_params``, monitor fields, and ``capture_settings``. ``upload_script_args``
-    forwards supported ``upload_session`` keyword arguments such as ``dry_run``,
-    ``test_upload``, ``validate_request``, and ``user_email``. A module-level
-    ``user_email`` remains supported for compatibility, or the upload API can rely
-    on ``AIND_TRANSFER_USER_EMAIL``. The launcher deliberately does not duplicate
-    downstream schemas.
+    forwards open-ended ``upload_session`` keyword arguments such as ``dry_run``,
+    ``test_upload``, ``validate_request``, and ``user_email`` while protecting
+    launcher-owned arguments. A module-level ``user_email`` remains supported for
+    compatibility, or the upload API can rely on ``AIND_TRANSFER_USER_EMAIL``.
+    The launcher deliberately does not duplicate downstream schemas.
 - **stimulus_table_predictive_processing**: Normalizes Predictive Processing stimulus tables for downstream analysis.
 - **mouse_weight_post_prompt**: Mirrors the pre prompt to capture the animal's weight after the run.
 - **experiment_notes_post_prompt**: Legacy notes prompt retained for compatibility; the ``experiment_notes_editor`` /

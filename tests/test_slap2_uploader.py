@@ -191,6 +191,7 @@ def test_upload_script_args_are_forwarded_and_sensitive_values_are_redacted(
                 "validate_request": True,
                 "user_email": "operator@aind.org",
                 "timeout_s": 60,
+                "future_onprem_option": "supported-by-newer-version",
             },
         }
     )
@@ -202,6 +203,7 @@ def test_upload_script_args_are_forwarded_and_sensitive_values_are_redacted(
         "validate_request": True,
         "user_email": "operator@aind.org",
         "timeout_s": 60,
+        "future_onprem_option": "supported-by-newer-version",
     }
     log_text = (archive_root / "launcher_metadata" / "upload.log").read_text(
         encoding="utf-8"
@@ -217,7 +219,11 @@ def test_upload_script_args_are_forwarded_and_sensitive_values_are_redacted(
         ({"upload_script_args": ["invalid"]}, "must be a JSON object"),
         (
             {"upload_script_args": {"session_path": "forbidden"}},
-            "unsupported upload_script_args: session_path",
+            "cannot override launcher-owned argument(s): session_path",
+        ),
+        (
+            {"upload_script_args": {"upload_transfer_settings": {}}},
+            "cannot override launcher-owned argument(s): upload_transfer_settings",
         ),
         (
             {

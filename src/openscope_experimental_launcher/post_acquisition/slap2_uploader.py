@@ -13,18 +13,11 @@ from typing import Any, Mapping
 
 LOG = logging.getLogger(__name__)
 
-_UPLOAD_SCRIPT_ARG_NAMES = {
-    "test_upload",
-    "force",
-    "project",
-    "open_bucket",
-    "skip_codeocean_pipeline",
-    "no_stim",
-    "user_email",
-    "transfer_service_url",
-    "dry_run",
-    "validate_request",
-    "timeout_s",
+_LAUNCHER_OWNED_UPLOAD_ARGS = {
+    "session_path",
+    "subject_id",
+    "session_datetime",
+    "upload_transfer_settings",
 }
 
 def _read_json_object(path: Path, *, label: str) -> dict[str, Any]:
@@ -73,10 +66,11 @@ def _resolve_upload_script_args(
     else:
         raise TypeError("upload_script_args must be a JSON object")
 
-    unknown = sorted(set(args) - _UPLOAD_SCRIPT_ARG_NAMES)
-    if unknown:
+    conflicting = sorted(set(args) & _LAUNCHER_OWNED_UPLOAD_ARGS)
+    if conflicting:
         raise ValueError(
-            "unsupported upload_script_args: " + ", ".join(unknown)
+            "upload_script_args cannot override launcher-owned argument(s): "
+            + ", ".join(conflicting)
         )
     if legacy_user_email is not None:
         if "user_email" in args:
