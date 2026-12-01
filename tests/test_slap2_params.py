@@ -53,6 +53,7 @@ def test_slap2_upload_runs_only_after_successful_archive(tmp_path):
     module_order = [entry["module_path"] for entry in pipeline]
 
     assert entries["session_archiver"]["on_failure"] == "abort"
+    assert entries["session_archiver"]["module_parameters"]["archive_id"] == "slap2"
     assert module_order.index("slap2_uploader") == (
         module_order.index("session_archiver") + 1
     )

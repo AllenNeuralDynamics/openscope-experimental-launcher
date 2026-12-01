@@ -22,6 +22,9 @@ from openscope_experimental_launcher.utils import param_utils
 
 LOG = logging.getLogger(__name__)
 
+_MANIFEST_VERSION = 2
+_FINAL_MANIFEST_NAME = "session_archiver_manifest.json"
+
 
 class DeferredTransfer(RuntimeError):
     """Raised when a file cannot complete transfer but should be retried later."""
@@ -52,6 +55,8 @@ class SessionArchiver:
         remove_empty_dirs: bool = False,
         enable_network_copy: bool = True,
         enable_backup_copy: bool = True,
+        session_uuid: str | None = None,
+        archive_id: str | None = None,
     ) -> None:
         self.session_dir = session_dir
         self.network_dir = network_dir
@@ -67,21 +72,35 @@ class SessionArchiver:
         self.remove_empty_dirs = remove_empty_dirs
         self.enable_network_copy = bool(enable_network_copy)
         self.enable_backup_copy = bool(enable_backup_copy)
+        self.session_uuid = session_uuid
+        self.archive_id = archive_id
+        self.network_manifest_path = (
+            self.network_dir / "launcher_metadata" / _FINAL_MANIFEST_NAME
+        )
 
         self._manifest: Dict[str, Any] = {}
         if self.manifest_path.exists():
             self._load_manifest()
         else:
             self._manifest = {
+                "manifest_version": _MANIFEST_VERSION,
                 "created_at": datetime.now(timezone.utc).isoformat(),
+                "session_uuid": self.session_uuid,
+                "archive_id": self.archive_id,
                 "session_dir": str(self.session_dir),
                 "network_dir": str(self.network_dir),
                 "backup_dir": str(self.backup_dir),
                 "files": {},
             }
+        self._manifest["manifest_version"] = _MANIFEST_VERSION
+        if self.session_uuid is not None:
+            self._manifest["session_uuid"] = self.session_uuid
+        if self.archive_id is not None:
+            self._manifest["archive_id"] = self.archive_id
         self.successful = 0
         self.failed = 0
         self.deferred = 0
+        self.network_complete = False
 
         self._routing_paths: list[Path] | None = None
         self._routing_rel: set[str] = set()
@@ -107,7 +126,7 @@ class SessionArchiver:
                 launcher_meta_dir = self.session_dir / "launcher_metadata"
                 if launcher_meta_dir.exists():
                     for path in launcher_meta_dir.rglob("*"):
-                        if path.is_file():
+                        if path.is_file() and not self._is_manifest_path(path):
                             rel_path = path.relative_to(self.session_dir)
                             always_include.append(rel_path.as_posix())
                 for required_rel in always_include:
@@ -123,9 +142,40 @@ class SessionArchiver:
 
     def run(self) -> None:
         start_time = datetime.now(timezone.utc)
+        self._invalidate_network_manifest()
+        self._set_archive_summary(
+            status="in_progress",
+            started_at=start_time.isoformat(),
+            completed_at=None,
+            network_selected_files=0,
+            network_verified_files=0,
+            network_failed_files=0,
+            pending_backup_files=0,
+        )
         bytes_transferred = 0
         # Always iterate full session for backup; gate network copy per routing manifest when present.
         all_files = list(self._iter_session_files())
+        current_rel = {
+            path.relative_to(self.session_dir).as_posix() for path in all_files
+        }
+        if self._routing_paths is None:
+            network_expected = set(current_rel) if self.enable_network_copy else set()
+        else:
+            network_expected = set(self._routing_rel) if self.enable_network_copy else set()
+
+        missing_routed = sorted(network_expected - current_rel)
+        for rel_key in missing_routed:
+            self.failed += 1
+            expected_path = self.network_dir / Path(rel_key)
+            self._mark_file(
+                rel_key,
+                status="error",
+                network_copy=True,
+                backup_copy=False,
+                network_path=str(expected_path),
+                error="Network-selected source file is missing",
+            )
+            LOG.error("Network-selected source file is missing: %s", rel_key)
         total_files = len(all_files)
         LOG.warning("Session archiver started | files=%d | network=%s | backup=%s", total_files, self.enable_network_copy, self.enable_backup_copy)
         iterator = iter(all_files)
@@ -153,7 +203,15 @@ class SessionArchiver:
             except Exception as exc:  # noqa: BLE001
                 self.failed += 1
                 LOG.error("Failed to archive '%s': %s", rel_key, exc, exc_info=True)
-                self._mark_file(rel_key, status="error", error=str(exc))
+                network_selected = self.enable_network_copy and network_allowed
+                fields: Dict[str, Any] = {
+                    "network_copy": network_selected,
+                    "backup_copy": self.enable_backup_copy,
+                    "error": str(exc),
+                }
+                if network_selected:
+                    fields["network_path"] = str(self.network_dir / rel_path)
+                self._mark_file(rel_key, status="error", **fields)
 
             now = datetime.now(timezone.utc)
             if (now - last_progress).total_seconds() >= 10:
@@ -170,6 +228,8 @@ class SessionArchiver:
 
         if self.remove_empty_dirs and not self.dry_run:
             self._prune_empty_directories()
+
+        self._finalize_manifest(network_expected)
 
         elapsed = (datetime.now(timezone.utc) - start_time).total_seconds()
         self._log_transfer_summary(bytes_transferred, elapsed)
@@ -194,8 +254,16 @@ class SessionArchiver:
 
     def _iter_session_files(self) -> Iterable[Path]:
         for path in self.session_dir.rglob("*"):
-            if path.is_file() and self._should_transfer(path):
+            if (
+                path.is_file()
+                and not self._is_manifest_path(path)
+                and self._should_transfer(path)
+            ):
                 yield path
+
+    def _is_manifest_path(self, path: Path) -> bool:
+        """Return whether *path* is the live archiver manifest."""
+        return path.resolve() == self.manifest_path.resolve()
 
     def _iter_routed_files(self) -> Iterable[Path]:
         # Follow routing manifest entries; fall back to full traversal if missing files
@@ -365,6 +433,65 @@ class SessionArchiver:
         self._manifest["updated_at"] = datetime.now(timezone.utc).isoformat()
         self._persist_manifest()
 
+    def _set_archive_summary(self, **values: Any) -> None:
+        """Update and persist the run-level archive summary."""
+        self._manifest["archive_summary"] = values
+        self._manifest["updated_at"] = datetime.now(timezone.utc).isoformat()
+        self._persist_manifest()
+
+    def _invalidate_network_manifest(self) -> None:
+        """Remove a stale readiness signal before a real network archive run."""
+        if not self.enable_network_copy or self.dry_run:
+            return
+        self.network_manifest_path.unlink(missing_ok=True)
+
+    def _finalize_manifest(self, network_expected: set[str]) -> None:
+        """Summarize this run and publish an atomic network-side success record."""
+        verified = 0
+        failed = 0
+        pending_backup = 0
+        files = self._manifest.get("files", {})
+
+        for rel_key in sorted(network_expected):
+            entry = files.get(rel_key)
+            if not isinstance(entry, dict) or entry.get("network_copy") is not True:
+                failed += 1
+                continue
+            status = entry.get("status")
+            if status not in {"complete", "pending_backup"}:
+                failed += 1
+                continue
+            network_path = entry.get("network_path")
+            if not network_path or not Path(str(network_path)).is_file():
+                failed += 1
+                continue
+            verified += 1
+            if status == "pending_backup":
+                pending_backup += 1
+
+        if self.dry_run:
+            status = "dry_run"
+        elif not self.enable_network_copy:
+            status = "network_disabled"
+        elif failed or not network_expected:
+            status = "failed"
+        else:
+            status = "network_complete"
+
+        self._set_archive_summary(
+            status=status,
+            started_at=self._manifest.get("archive_summary", {}).get("started_at"),
+            completed_at=datetime.now(timezone.utc).isoformat(),
+            network_selected_files=len(network_expected),
+            network_verified_files=verified,
+            network_failed_files=failed,
+            pending_backup_files=pending_backup,
+        )
+
+        if status == "network_complete":
+            self._write_manifest_atomic(self.network_manifest_path)
+            self.network_complete = True
+
     def _load_manifest(self) -> None:
         with self.manifest_path.open("r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -375,11 +502,15 @@ class SessionArchiver:
         LOG.info("Loaded existing manifest with %s entries", len(self._manifest["files"]))
 
     def _persist_manifest(self) -> None:
-        self.manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_manifest_atomic(self.manifest_path)
+
+    def _write_manifest_atomic(self, destination: Path) -> None:
+        """Write the current manifest atomically to *destination*."""
+        destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             "w",
             delete=False,
-            dir=self.manifest_path.parent,
+            dir=destination.parent,
             prefix=".manifest_",
             suffix=".json",
             encoding="utf-8",
@@ -390,17 +521,17 @@ class SessionArchiver:
         # Windows can transiently lock the target; retry a few times before giving up.
         for attempt in range(3):
             try:
-                temp_path.replace(self.manifest_path)
+                temp_path.replace(destination)
                 return
             except PermissionError:
-                if self.manifest_path.exists():
+                if destination.exists():
                     try:
-                        self.manifest_path.unlink()
+                        destination.unlink()
                     except OSError:
                         pass
                 time.sleep(0.2 * (attempt + 1))
         # Final attempt without swallowing the error so callers see the failure.
-        temp_path.replace(self.manifest_path)
+        temp_path.replace(destination)
 
     def _prune_empty_directories(self) -> None:
         directories = {
@@ -595,6 +726,12 @@ def run_post_acquisition(
         enable_network_copy=move_to_network,
         enable_backup_copy=copy_to_backup,
         routing_manifest_path=routing_manifest_path,
+        session_uuid=(
+            str(params["session_uuid"]) if params.get("session_uuid") is not None else None
+        ),
+        archive_id=(
+            str(params["archive_id"]) if params.get("archive_id") is not None else None
+        ),
     )
 
     LOG.info("Session directory: %s", session_dir)
@@ -629,4 +766,6 @@ def run_post_acquisition(
         archiver.deferred,
         archiver.failed,
     )
+    if move_to_network and not archiver.dry_run:
+        return 0 if archiver.network_complete else 3
     return 0 if archiver.failed == 0 else 3
