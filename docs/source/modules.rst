@@ -171,11 +171,14 @@ Post-Acquisition Modules
     Requires ``session_dir`` (point it at ``{output_session_folder}``), plus ``network_dir`` and ``backup_dir``. Other
     knobs include ``include_patterns``, ``exclude_patterns``, ``skip_completed``, ``checksum_algo``, and ``max_retries``;
     all support placeholder expansion.
-- **slap2_uploader**: Runs last after a successful ``session_archiver`` step. When ``automatic_upload`` is true it resolves
-    the actual destination from ``launcher_metadata/session_archiver_manifest.json``, verifies the successful acquisition and
-    archived SLAP2 inputs, generates current AIND metadata, and asks the transfer service to accept the upload. Its complete
-    record is written to ``launcher_metadata/upload.log`` under the archived session root. A successful module result means
-    dispatch was accepted; it does not mean transfer or downstream processing has finished.
+- **slap2_uploader**: When ``automatic_upload`` is true, generates current AIND metadata for ``upload_session_dir`` and asks
+    the transfer service to accept one upload request. Its record is written to ``launcher_metadata/upload.log`` under that
+    session root. A successful module result means dispatch was accepted; it does not mean transfer or downstream processing
+    has finished, and the module does not poll ongoing status.
+
+    The uploader deliberately does not inspect launcher end state, archiver manifests, or synchronization results. Pipeline
+    ordering and failure policies determine whether it runs, allowing an operator-approved continuation to use the same upload
+    module. ``session_dir`` and then ``output_session_folder`` are compatibility fallbacks when ``upload_session_dir`` is absent.
 
     ``upload_transfer_settings`` is an optional mapping or JSON file path passed
     to the supported ``slap2_onprem_handling`` upload API. Relative paths resolve

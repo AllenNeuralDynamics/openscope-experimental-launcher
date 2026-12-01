@@ -77,7 +77,8 @@
             "module_path": "slap2_uploader",
             "on_failure": "abort",
             "module_parameters": {
-                "automatic_upload": true
+                "automatic_upload": true,
+                "upload_session_dir": "\\\\allen\\aind\\scratch\\OpenScope\\Slap2\\Data\\{subject_id}\\{session_uuid}"
             }
         }
     ],

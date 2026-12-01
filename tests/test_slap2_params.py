@@ -57,3 +57,10 @@ def test_slap2_upload_runs_only_after_successful_archive(tmp_path):
     assert module_order.index("slap2_uploader") == (
         module_order.index("session_archiver") + 1
     )
+    archive_dir = Path(
+        entries["session_archiver"]["module_parameters"]["network_dir"]
+    )
+    upload_dir = Path(
+        entries["slap2_uploader"]["module_parameters"]["upload_session_dir"]
+    )
+    assert archive_dir.parent == upload_dir

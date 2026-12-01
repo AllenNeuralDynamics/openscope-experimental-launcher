@@ -132,7 +132,10 @@ and the on-prem package's processing defaults:
       "module_type": "launcher_module",
       "module_path": "slap2_uploader",
       "on_failure": "abort",
-      "module_parameters": {"automatic_upload": true}
+      "module_parameters": {
+         "automatic_upload": true,
+         "upload_session_dir": "//server/archive/{subject_id}/{session_uuid}"
+      }
    }
 
 Only experiment-specific overrides need to be included. They are passed to
@@ -160,13 +163,14 @@ are resolved from the directory containing the original parameter pack. Its
 contents are partial overrides recursively merged over the on-prem package's
 defaults, and can select either a Code Ocean capsule or pipeline.
 
-Place this entry immediately after ``session_archiver`` and configure the
-archiver with ``"on_failure": "abort"``. This prevents transfer submission
-after any partial archive; the uploader also retains its own archive-manifest
-and network-copy checks as defense in depth. The upload log is written to
-``launcher_metadata/upload.log`` in the archived session. Success means the
+Pipeline ordering and failure policy determine when this module runs. A strict
+workflow places it after a synchronized ``session_archiver`` configured with
+``"on_failure": "abort"``; an operator-controlled workflow may deliberately
+continue after an earlier failure. The uploader itself does not interpret
+acquisition or archiver status. The upload log is written to
+``launcher_metadata/upload.log`` in ``upload_session_dir``. Success means the
 transfer service accepted the job, not that transfer or Code Ocean processing
-has completed.
+has completed; no ongoing status is polled.
 
 Reference
 ---------

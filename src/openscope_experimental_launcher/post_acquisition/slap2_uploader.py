@@ -1,4 +1,4 @@
-"""Upload an archived SLAP2 session after successful acquisition and archival."""
+"""Generate metadata and submit a SLAP2 session to the transfer service."""
 
 from __future__ import annotations
 
@@ -12,10 +12,6 @@ import traceback
 from typing import Any, Mapping
 
 LOG = logging.getLogger(__name__)
-
-_DATA_DIRS = {"dynamic_data", "static_data"}
-_REQUIRED_DATA_SUFFIXES = {".dat", ".meta"}
-
 
 def _read_json_object(path: Path, *, label: str) -> dict[str, Any]:
     """Read a required JSON object with an actionable error message."""
@@ -52,68 +48,6 @@ def _resolve_upload_transfer_settings(
     )
 
 
-def _archived_paths(manifest: Mapping[str, Any]) -> tuple[Path, Path]:
-    """Return the archived session root and its SLAP2 modality directory."""
-    network_value = manifest.get("network_dir")
-    if not network_value:
-        raise ValueError("Archiver manifest does not record network_dir")
-
-    network_dir = Path(str(network_value))
-    if network_dir.name.casefold() == "slap2":
-        return network_dir.parent, network_dir
-    return network_dir, network_dir / "slap2"
-
-
-def _verify_archived_inputs(manifest: Mapping[str, Any], slap2_dir: Path) -> None:
-    """Require verified network copies for the SLAP2 data selected for upload."""
-    files = manifest.get("files")
-    if not isinstance(files, dict) or not files:
-        raise ValueError("Archiver manifest has no file records")
-
-    copied_suffixes: set[str] = set()
-    for relative_name, raw_entry in files.items():
-        if not isinstance(raw_entry, dict):
-            raise ValueError(f"Invalid archiver record for {relative_name!r}")
-
-        network_copy = raw_entry.get("network_copy")
-        if network_copy is False:
-            continue
-        if network_copy is not True:
-            raise ValueError(
-                f"Archive record {relative_name!r} has no verified network-copy status"
-            )
-
-        status = raw_entry.get("status")
-        if status not in {"complete", "pending_backup"}:
-            raise ValueError(
-                f"Network-selected archive record {relative_name!r} has status "
-                f"{status!r}"
-            )
-
-        relative_path = Path(str(relative_name))
-        network_path = raw_entry.get("network_path")
-        expected_path = slap2_dir / relative_path
-        copied_path = Path(str(network_path)) if network_path else expected_path
-        if not copied_path.is_file():
-            raise FileNotFoundError(
-                f"Network-selected archive file is missing for {relative_name!r}: "
-                f"{copied_path}"
-            )
-        if (
-            relative_path.parts
-            and relative_path.parts[0] in _DATA_DIRS
-            and relative_path.suffix.casefold() in _REQUIRED_DATA_SUFFIXES
-        ):
-            copied_suffixes.add(relative_path.suffix.casefold())
-
-    missing = sorted(_REQUIRED_DATA_SUFFIXES - copied_suffixes)
-    if missing:
-        raise ValueError(
-            "Archived SLAP2 input is incomplete; no verified network copy for "
-            + ", ".join(missing)
-        )
-
-
 def _write_event(handle, message: str) -> None:
     timestamp = datetime.now(timezone.utc).isoformat()
     print(f"[{timestamp}] {message}", file=handle, flush=True)
@@ -129,10 +63,10 @@ def _log_http_error(handle, exc: BaseException) -> None:
         _write_event(handle, f"HTTP response body: {body}")
 
 
-def _copy_root_instrument_if_needed(session_root: Path, slap2_dir: Path) -> None:
+def _copy_root_instrument_if_needed(session_root: Path) -> None:
     """Promote the archived rig instrument file to the AIND session root."""
     destination = session_root / "instrument.json"
-    source = slap2_dir / "instrument.json"
+    source = session_root / "slap2" / "instrument.json"
     if not destination.exists() and source.is_file():
         shutil.copy2(source, destination)
 
@@ -141,7 +75,12 @@ def run_post_acquisition(
     params: Mapping[str, Any],
     overrides: Mapping[str, Any] | None = None,
 ) -> int:
-    """Generate metadata and dispatch transfer for a safely archived session."""
+    """Generate metadata and dispatch one transfer-service request.
+
+    This module intentionally does not inspect acquisition state, archiver
+    manifests, or synchronization results. Pipeline ordering and failure
+    policies determine whether it is invoked.
+    """
     merged = dict(params)
     if overrides:
         merged.update(overrides)
@@ -150,28 +89,21 @@ def run_post_acquisition(
         LOG.info("Automatic SLAP2 upload is disabled; skipping upload")
         return 0
 
-    session_value = merged.get("output_session_folder") or merged.get("session_dir")
+    session_value = (
+        merged.get("upload_session_dir")
+        or merged.get("session_dir")
+        or merged.get("output_session_folder")
+    )
     if not session_value:
-        LOG.error("Automatic upload requires output_session_folder or session_dir")
+        LOG.error(
+            "Automatic upload requires upload_session_dir, session_dir, or "
+            "output_session_folder"
+        )
         return 2
 
-    local_session = Path(str(session_value))
-    local_metadata = local_session / "launcher_metadata"
-    manifest_path = local_metadata / "session_archiver_manifest.json"
-    end_state_path = local_metadata / "end_state.json"
-
-    try:
-        end_state = _read_json_object(end_state_path, label="launcher end state")
-        if end_state.get("process_returncode") != 0:
-            raise ValueError(
-                "Acquisition did not complete successfully: "
-                f"process_returncode={end_state.get('process_returncode')!r}"
-            )
-        manifest = _read_json_object(manifest_path, label="archiver manifest")
-        session_root, slap2_dir = _archived_paths(manifest)
-        _verify_archived_inputs(manifest, slap2_dir)
-    except Exception as exc:  # noqa: BLE001 - module boundary reports failure
-        LOG.error("Automatic SLAP2 upload preflight failed: %s", exc, exc_info=True)
+    session_root = Path(str(session_value))
+    if not session_root.is_dir():
+        LOG.error("Upload session directory does not exist: %s", session_root)
         return 2
 
     try:
@@ -213,7 +145,7 @@ def run_post_acquisition(
                 )
 
                 _write_event(handle, "Metadata generation started")
-                _copy_root_instrument_if_needed(session_root, slap2_dir)
+                _copy_root_instrument_if_needed(session_root)
                 subject_id, session_datetime = generate_metadata_jsons(
                     str(merged.get("session_uuid") or session_root.name),
                     session_root,

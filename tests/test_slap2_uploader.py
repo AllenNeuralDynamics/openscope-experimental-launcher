@@ -15,39 +15,19 @@ def _write_json(path: Path, value) -> None:
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
-def _ready_session(tmp_path: Path, *, data_status: str = "complete"):
-    local_session = tmp_path / "local"
-    local_metadata = local_session / "launcher_metadata"
+def _ready_session(tmp_path: Path):
     archive_root = tmp_path / "archive" / "subject_2026-01-02_03-04-05"
     slap2_dir = archive_root / "slap2"
     dynamic_dir = slap2_dir / "dynamic_data"
     dynamic_dir.mkdir(parents=True)
 
-    files = {}
     for filename in ("acquisition_DMD1.meta", "acquisition_DMD1.dat"):
         archived_file = dynamic_dir / filename
         archived_file.write_text("payload", encoding="utf-8")
-        files[f"dynamic_data/{filename}"] = {
-            "status": data_status,
-            "network_copy": True,
-            "network_path": str(archived_file),
-            "backup_copy": data_status == "complete",
-        }
 
     instrument = slap2_dir / "instrument.json"
     instrument.write_text('{"instrument": true}', encoding="utf-8")
-    files["instrument.json"] = {
-        "status": "complete",
-        "network_copy": True,
-        "network_path": str(instrument),
-    }
-
-    _write_json(local_metadata / "end_state.json", {"process_returncode": 0})
-    _write_json(
-        local_metadata / "session_archiver_manifest.json",
-        {"network_dir": str(slap2_dir), "files": files},
-    )
-    return local_session, archive_root, slap2_dir
+    return archive_root, slap2_dir
 
 
 def _install_fake_onprem(monkeypatch, *, upload_result=None, upload_error=None):
@@ -92,90 +72,53 @@ def test_disabled_upload_returns_success_without_inspecting_session(tmp_path):
     assert not (tmp_path / "missing").exists()
 
 
-@pytest.mark.parametrize("missing_name", ["end_state.json", "session_archiver_manifest.json"])
-def test_missing_local_preflight_artifact_fails(tmp_path, missing_name):
-    local_session, _, _ = _ready_session(tmp_path)
-    (local_session / "launcher_metadata" / missing_name).unlink()
-
-    assert slap2_uploader.run_post_acquisition(
-        {"automatic_upload": True, "output_session_folder": str(local_session)}
-    ) == 2
-
-
-def test_failed_acquisition_or_incomplete_archive_blocks_upload(tmp_path):
-    local_session, _, _ = _ready_session(tmp_path)
-    _write_json(
-        local_session / "launcher_metadata" / "end_state.json",
-        {"process_returncode": 1},
-    )
-    assert slap2_uploader.run_post_acquisition(
-        {"automatic_upload": True, "output_session_folder": str(local_session)}
-    ) == 2
-
-    _write_json(
-        local_session / "launcher_metadata" / "end_state.json",
-        {"process_returncode": 0},
-    )
-    manifest_path = (
-        local_session / "launcher_metadata" / "session_archiver_manifest.json"
-    )
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["files"]["dynamic_data/acquisition_DMD1.dat"]["network_copy"] = False
-    _write_json(manifest_path, manifest)
-    assert slap2_uploader.run_post_acquisition(
-        {"automatic_upload": True, "output_session_folder": str(local_session)}
-    ) == 2
-
-
-def test_network_selected_non_data_file_failure_blocks_upload(tmp_path, monkeypatch):
-    local_session, _, _ = _ready_session(tmp_path)
-    calls = _install_fake_onprem(monkeypatch)
-    manifest_path = (
-        local_session / "launcher_metadata" / "session_archiver_manifest.json"
-    )
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["files"]["notes/experiment_notes.txt"] = {
-        "status": "error",
-        "error": "network share unavailable",
-    }
-    _write_json(manifest_path, manifest)
-
-    assert slap2_uploader.run_post_acquisition(
-        {"automatic_upload": True, "output_session_folder": str(local_session)}
-    ) == 2
-    assert calls.get("upload", []) == []
-
-
-def test_backup_only_non_data_file_does_not_block_upload(tmp_path, monkeypatch):
-    local_session, _, _ = _ready_session(tmp_path)
-    calls = _install_fake_onprem(monkeypatch)
-    manifest_path = (
-        local_session / "launcher_metadata" / "session_archiver_manifest.json"
-    )
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["files"]["notes/experiment_notes.txt"] = {
-        "status": "complete",
-        "network_copy": False,
-        "backup_copy": True,
-    }
-    _write_json(manifest_path, manifest)
-
-    assert slap2_uploader.run_post_acquisition(
-        {"automatic_upload": True, "output_session_folder": str(local_session)}
-    ) == 0
-    assert calls["upload"]
-
-
-def test_pending_backup_is_accepted_and_default_upload_is_dispatched(tmp_path, monkeypatch):
-    local_session, archive_root, slap2_dir = _ready_session(
-        tmp_path, data_status="pending_backup"
-    )
+def test_missing_upload_session_directory_fails_configuration(tmp_path, monkeypatch):
     calls = _install_fake_onprem(monkeypatch)
 
     result = slap2_uploader.run_post_acquisition(
         {
             "automatic_upload": True,
-            "output_session_folder": str(local_session),
+            "upload_session_dir": str(tmp_path / "missing"),
+        }
+    )
+
+    assert result == 2
+    assert calls == {}
+
+
+def test_uploader_does_not_interpret_launcher_or_archiver_status(tmp_path, monkeypatch):
+    archive_root, _ = _ready_session(tmp_path)
+    calls = _install_fake_onprem(monkeypatch)
+    _write_json(
+        archive_root / "launcher_metadata" / "end_state.json",
+        {"process_returncode": 1},
+    )
+    _write_json(
+        archive_root / "launcher_metadata" / "session_archiver_manifest.json",
+        {"archive_summary": {"status": "failed"}},
+    )
+
+    result = slap2_uploader.run_post_acquisition(
+        {
+            "automatic_upload": True,
+            "upload_session_dir": str(archive_root),
+            "session_uuid": "operator-approved-session",
+        }
+    )
+
+    assert result == 0
+    assert calls["generate"] == ("operator-approved-session", archive_root)
+    assert calls["upload"][0] == archive_root
+
+
+def test_explicit_session_is_prepared_and_default_upload_is_dispatched(tmp_path, monkeypatch):
+    archive_root, slap2_dir = _ready_session(tmp_path)
+    calls = _install_fake_onprem(monkeypatch)
+
+    result = slap2_uploader.run_post_acquisition(
+        {
+            "automatic_upload": True,
+            "upload_session_dir": str(archive_root),
             "session_uuid": "session-id",
         }
     )
@@ -202,7 +145,7 @@ def test_pending_backup_is_accepted_and_default_upload_is_dispatched(tmp_path, m
 def test_inline_upload_transfer_settings_are_forwarded_without_schema_duplication(
     tmp_path, monkeypatch
 ):
-    local_session, archive_root, _ = _ready_session(tmp_path)
+    archive_root, _ = _ready_session(tmp_path)
     calls = _install_fake_onprem(monkeypatch)
     upload_transfer_settings = {
         "run_params": {
@@ -214,7 +157,7 @@ def test_inline_upload_transfer_settings_are_forwarded_without_schema_duplicatio
     result = slap2_uploader.run_post_acquisition(
         {
             "automatic_upload": True,
-            "output_session_folder": str(local_session),
+            "upload_session_dir": str(archive_root),
             "upload_transfer_settings": upload_transfer_settings,
             "user_email": "operator@aind.org",
         }
@@ -234,7 +177,7 @@ def test_inline_upload_transfer_settings_are_forwarded_without_schema_duplicatio
 
 
 def test_settings_path_is_resolved_relative_to_parameter_pack(tmp_path, monkeypatch):
-    local_session, _, _ = _ready_session(tmp_path)
+    archive_root, _ = _ready_session(tmp_path)
     calls = _install_fake_onprem(monkeypatch)
     pack_dir = tmp_path / "packs"
     settings_path = pack_dir / "upload_settings" / "peakth.json"
@@ -246,7 +189,7 @@ def test_settings_path_is_resolved_relative_to_parameter_pack(tmp_path, monkeypa
     result = slap2_uploader.run_post_acquisition(
         {
             "automatic_upload": True,
-            "output_session_folder": str(local_session),
+            "upload_session_dir": str(archive_root),
             "_parameter_file_directory": str(pack_dir),
             "upload_transfer_settings": "upload_settings/peakth.json",
         }
@@ -262,13 +205,13 @@ def test_settings_path_is_resolved_relative_to_parameter_pack(tmp_path, monkeypa
 def test_invalid_upload_transfer_settings_fail_preflight(
     tmp_path, monkeypatch, settings
 ):
-    local_session, _, _ = _ready_session(tmp_path)
+    archive_root, _ = _ready_session(tmp_path)
     calls = _install_fake_onprem(monkeypatch)
 
     result = slap2_uploader.run_post_acquisition(
         {
             "automatic_upload": True,
-            "output_session_folder": str(local_session),
+            "upload_session_dir": str(archive_root),
             "upload_transfer_settings": settings,
         }
     )
@@ -278,14 +221,14 @@ def test_invalid_upload_transfer_settings_fail_preflight(
 
 
 def test_missing_submitter_email_fails_and_is_logged(tmp_path, monkeypatch):
-    local_session, archive_root, _ = _ready_session(tmp_path)
+    archive_root, _ = _ready_session(tmp_path)
     _install_fake_onprem(
         monkeypatch,
         upload_error=ValueError("A transfer-service user email is required"),
     )
 
     result = slap2_uploader.run_post_acquisition(
-        {"automatic_upload": True, "output_session_folder": str(local_session)}
+        {"automatic_upload": True, "upload_session_dir": str(archive_root)}
     )
 
     assert result == 3
@@ -296,7 +239,7 @@ def test_missing_submitter_email_fails_and_is_logged(tmp_path, monkeypatch):
 
 
 def test_metadata_or_transfer_failure_is_logged(tmp_path, monkeypatch):
-    local_session, archive_root, _ = _ready_session(tmp_path)
+    archive_root, _ = _ready_session(tmp_path)
 
     class TransferFailure(RuntimeError):
         pass
@@ -308,7 +251,7 @@ def test_metadata_or_transfer_failure_is_logged(tmp_path, monkeypatch):
     _install_fake_onprem(monkeypatch, upload_error=failure)
 
     result = slap2_uploader.run_post_acquisition(
-        {"automatic_upload": True, "output_session_folder": str(local_session)}
+        {"automatic_upload": True, "upload_session_dir": str(archive_root)}
     )
 
     assert result == 3
@@ -323,7 +266,7 @@ def test_metadata_or_transfer_failure_is_logged(tmp_path, monkeypatch):
 def test_upload_log_directory_failure_returns_upload_error(
     tmp_path, monkeypatch, caplog
 ):
-    local_session, archive_root, _ = _ready_session(tmp_path)
+    archive_root, _ = _ready_session(tmp_path)
     calls = _install_fake_onprem(monkeypatch)
     upload_log_parent = archive_root / "launcher_metadata"
     original_mkdir = Path.mkdir
@@ -336,7 +279,7 @@ def test_upload_log_directory_failure_returns_upload_error(
     monkeypatch.setattr(Path, "mkdir", fail_upload_log_mkdir)
 
     result = slap2_uploader.run_post_acquisition(
-        {"automatic_upload": True, "output_session_folder": str(local_session)}
+        {"automatic_upload": True, "upload_session_dir": str(archive_root)}
     )
 
     assert result == 3
