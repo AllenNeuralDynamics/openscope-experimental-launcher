@@ -335,6 +335,7 @@ def test_prompt_to_continue_is_local_and_audited(tmp_path):
         module_path="handoff",
         module_success=True,
         logger=LOGGER,
+        next_step="submit_upload",
         continue_prompt=lambda _checkpoint, pending: pending == ("ophys",),
     )
 
@@ -346,6 +347,19 @@ def test_prompt_to_continue_is_local_and_audited(tmp_path):
     payload = json.loads(audit.read_text(encoding="utf-8"))
     assert payload["checkpoint_id"] == "ready"
     assert payload["pending_participants"] == ["ophys"]
+    assert payload["next_step"] == "submit_upload"
+
+
+def test_continue_confirmation_names_next_step():
+    message = checkpoint_sync._continue_confirmation_message(
+        "data_post_processing",
+        ("behavior-videos",),
+        "slap2_uploader",
+    )
+
+    assert "behavior-videos" in message
+    assert "proceed to 'slap2_uploader'" in message
+    assert message.endswith("[y/N] ")
 
 
 def test_prompt_to_continue_does_not_override_local_module_failure(tmp_path):

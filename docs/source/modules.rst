@@ -325,7 +325,8 @@ Synchronization fields:
 * ``prompt_to_continue`` — when true in an interactive Windows terminal, pressing ``C`` and confirming allows only that launcher
     to stop waiting for missing participants. The published module result is retained, missing participants are not marked
     successful, local module failures remain failures, and the decision is appended to
-    ``launcher_metadata/synchronization_overrides.jsonl``.
+    ``launcher_metadata/synchronization_overrides.jsonl``. The waiting display and confirmation identify the next module (or
+    acquisition/pipeline completion) that will run if continuation is confirmed.
 
 Optional fields override top-level ``synchronization_defaults``. Built-in defaults are 86,400 seconds for
 ``timeout_seconds``, 60 seconds for ``retry_interval_seconds``, and ``"fail"`` for ``on_partner_failure``.

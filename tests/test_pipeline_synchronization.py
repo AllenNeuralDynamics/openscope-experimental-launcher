@@ -95,6 +95,7 @@ def test_failed_module_synchronizes_before_abort_policy(tmp_path, monkeypatch):
     assert modules == ["fail"]
     assert len(calls) == 1
     assert calls[0][1]["defaults"] == {"timeout_seconds": 123}
+    assert calls[0][1]["next_step"] == "after"
     assert launcher._stage_abort["pre_acquisition_pipeline"] is True
 
 

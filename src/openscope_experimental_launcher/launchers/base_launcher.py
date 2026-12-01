@@ -794,6 +794,31 @@ class BaseLauncher:
         failed_steps = []
         abort_stage = False
 
+        def _entry_step_name(raw_entry: Any) -> Optional[str]:
+            if isinstance(raw_entry, str):
+                return raw_entry
+            if not isinstance(raw_entry, dict):
+                return None
+            if enable_legacy_repo_module and raw_entry.get("type") == "repo_module":
+                path = raw_entry.get("repo_relative_path")
+            else:
+                if raw_entry.get("module_type", "launcher_module") not in {
+                    "launcher_module",
+                    "script_module",
+                }:
+                    return None
+                path = raw_entry.get("module_path")
+            return str(path) if path else None
+
+        def _next_step_name(current_index: int) -> str:
+            for later_entry in pipeline[current_index + 1:]:
+                step_name = _entry_step_name(later_entry)
+                if step_name:
+                    return step_name
+            if pipeline_key == "pre_acquisition_pipeline":
+                return "acquisition"
+            return "end of post-acquisition pipeline"
+
         def _failure_policy(entry: dict) -> str:
             """Resolve per-step failure policy.
 
@@ -968,7 +993,7 @@ class BaseLauncher:
                 logging.exception(f"Script module error {path_in_repo}: {e}")
                 return False
 
-        for raw_entry in pipeline:
+        for entry_index, raw_entry in enumerate(pipeline):
             if enable_legacy_repo_module and isinstance(raw_entry, dict) and raw_entry.get('type') == 'repo_module':
                 legacy_path = raw_entry.get('repo_relative_path')
                 legacy_func = raw_entry.get('function')
@@ -1028,6 +1053,7 @@ class BaseLauncher:
                         module_path=str(module_path),
                         module_success=module_ok,
                         logger=logging.getLogger(__name__),
+                        next_step=_next_step_name(entry_index),
                     )
                     ok = outcome.effective_success
                 except Exception as exc:

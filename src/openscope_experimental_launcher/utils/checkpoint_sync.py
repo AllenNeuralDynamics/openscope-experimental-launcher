@@ -338,10 +338,12 @@ class _WaitProgress:
         config: CheckpointConfig,
         logger: logging.Logger,
         continue_prompt: Callable[[str, tuple[str, ...]], bool] | None,
+        next_step: str | None,
     ) -> None:
         self.config = config
         self.logger = logger
         self.continue_prompt = continue_prompt
+        self.next_step = next_step
         self.started = time.monotonic()
         self.check_count = 0
         self._last_state: tuple[tuple[str, ...], tuple[str, ...]] | None = None
@@ -371,7 +373,14 @@ class _WaitProgress:
             f"checked in: {_names(checked_in)}; pending: {_names(pending)}"
         )
         if self._interactive:
-            suffix = "; press C to continue without pending participants" if self.config.prompt_to_continue else ""
+            destination = (
+                f" to {self.next_step!r}" if self.next_step else ""
+            )
+            suffix = (
+                f"; press C to continue{destination} without pending participants"
+                if self.config.prompt_to_continue
+                else ""
+            )
             print("\r" + message + suffix, end="", flush=True)
         if state != self._last_state or now >= self._next_heartbeat:
             self.logger.warning(message)
@@ -396,7 +405,9 @@ class _WaitProgress:
 
 
 def _default_continue_prompt(
-    checkpoint_id: str, pending: tuple[str, ...]
+    checkpoint_id: str,
+    pending: tuple[str, ...],
+    next_step: str | None,
 ) -> bool:
     """Poll Windows console input and confirm a requested local continuation."""
     if not bool(getattr(sys.stdin, "isatty", lambda: False)()):
@@ -410,11 +421,22 @@ def _default_continue_prompt(
     key = msvcrt.getwch().casefold()
     if key != "c":
         return False
-    answer = input(
-        f"\nCheckpoint {checkpoint_id!r} is still waiting for "
-        f"{', '.join(pending)}. Continue anyway? [y/N] "
-    )
+    answer = input(_continue_confirmation_message(checkpoint_id, pending, next_step))
     return answer.strip().casefold() == "y"
+
+
+def _continue_confirmation_message(
+    checkpoint_id: str,
+    pending: tuple[str, ...],
+    next_step: str | None,
+) -> str:
+    destination = (
+        f" and proceed to {next_step!r}" if next_step else ""
+    )
+    return (
+        f"\nCheckpoint {checkpoint_id!r} is still waiting for "
+        f"{', '.join(pending)}. Stop waiting{destination}? [y/N] "
+    )
 
 
 def _record_operator_continue(
@@ -429,6 +451,7 @@ def _record_operator_continue(
         "checkpoint_id": config.checkpoint_id,
         "participant_id": config.participant_id,
         "pending_participants": list(pending),
+        "next_step": progress.next_step,
         "status_checks": progress.check_count,
         "elapsed_seconds": round(time.monotonic() - progress.started, 3),
     }
@@ -471,6 +494,7 @@ def synchronize_checkpoint(
     module_path: str,
     module_success: bool,
     logger: logging.Logger,
+    next_step: str | None = None,
     continue_prompt: Callable[[str, tuple[str, ...]], bool] | None = None,
 ) -> CheckpointOutcome:
     """Publish a module result and wait for every checkpoint participant."""
@@ -486,11 +510,21 @@ def synchronize_checkpoint(
         config.participant_id,
         report.status,
     )
-    prompt = continue_prompt or _default_continue_prompt
+    prompt = continue_prompt or (
+        lambda checkpoint_id, pending: _default_continue_prompt(
+            checkpoint_id, pending, next_step
+        )
+    )
     if config.uses_tcp:
-        result = _synchronize_tcp(config, report, logger, prompt)
+        result = _synchronize_tcp(config, report, logger, prompt, next_step)
     else:
-        result = _synchronize_filesystem(config, report, logger, continue_prompt=prompt)
+        result = _synchronize_filesystem(
+            config,
+            report,
+            logger,
+            continue_prompt=prompt,
+            next_step=next_step,
+        )
     outcome = CheckpointOutcome(
         config=config,
         reports=result.reports,
@@ -516,6 +550,7 @@ def _synchronize_filesystem(
     logger: logging.Logger,
     *,
     continue_prompt: Callable[[str, tuple[str, ...]], bool] | None = None,
+    next_step: str | None = None,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> _SynchronizationResult:
@@ -524,7 +559,7 @@ def _synchronize_filesystem(
     _write_json_atomic(checkpoint_dir / f"{config.participant_id}.json", report.to_dict())
 
     deadline = monotonic() + config.timeout_seconds
-    progress = _WaitProgress(config, logger, continue_prompt)
+    progress = _WaitProgress(config, logger, continue_prompt, next_step)
     while True:
         reports: dict[str, CheckpointReport] = {}
         missing: list[str] = []
@@ -612,10 +647,11 @@ def _synchronize_tcp(
     report: CheckpointReport,
     logger: logging.Logger,
     continue_prompt: Callable[[str, tuple[str, ...]], bool] | None,
+    next_step: str | None,
 ) -> _SynchronizationResult:
     if config.role == "master":
-        return _tcp_master(config, report, logger, continue_prompt)
-    return _tcp_slave(config, report, logger, continue_prompt)
+        return _tcp_master(config, report, logger, continue_prompt, next_step)
+    return _tcp_slave(config, report, logger, continue_prompt, next_step)
 
 
 def _tcp_master(
@@ -623,6 +659,7 @@ def _tcp_master(
     report: CheckpointReport,
     logger: logging.Logger,
     continue_prompt: Callable[[str, tuple[str, ...]], bool] | None,
+    next_step: str | None,
 ) -> _SynchronizationResult:
     assert config.port is not None
     results = {config.participant_id: report}
@@ -633,7 +670,7 @@ def _tcp_master(
         server.bind((config.bind_host, config.port))
         server.listen(max(len(config.expected_participants) - 1, 1))
         deadline = time.monotonic() + config.timeout_seconds
-        progress = _WaitProgress(config, logger, continue_prompt)
+        progress = _WaitProgress(config, logger, continue_prompt, next_step)
         while True:
             if len(results) == len(config.expected_participants):
                 break
@@ -735,12 +772,13 @@ def _tcp_slave(
     report: CheckpointReport,
     logger: logging.Logger,
     continue_prompt: Callable[[str, tuple[str, ...]], bool] | None,
+    next_step: str | None,
 ) -> _SynchronizationResult:
     assert config.master_host is not None
     assert config.port is not None
     deadline = time.monotonic() + config.timeout_seconds
     last_error: Exception | None = None
-    progress = _WaitProgress(config, logger, continue_prompt)
+    progress = _WaitProgress(config, logger, continue_prompt, next_step)
     observed_reports: dict[str, CheckpointReport] = {
         config.participant_id: report
     }
