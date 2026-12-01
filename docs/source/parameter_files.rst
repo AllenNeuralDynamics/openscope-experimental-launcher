@@ -24,6 +24,11 @@ Core Keys
    ``module_type``, ``module_path``, and ``module_parameters``. See :ref:`Pipeline Entry Schema <pipeline-entry-schema>`
    in :doc:`modules` for details.
 
+``participant_id`` / ``synchronization_defaults`` (optional)
+   Configure named cross-launcher checkpoints. Identity is declared once per launcher; module entries provide named rendezvous
+   points and may override participant subsets or policies. The startup session-sync handshake validates the complete checkpoint
+   graph before acquisition. See :ref:`Cross-Launcher Checkpoints <cross-launcher-checkpoints>` in :doc:`modules`.
+
 Placeholders
 ------------
 

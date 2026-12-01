@@ -281,6 +281,78 @@ Each element of ``pre_acquisition_pipeline`` or ``post_acquisition_pipeline`` ca
 Field semantics and placeholder expansion rules are summarized in :doc:`parameter_files`; refer there for a comprehensive
 reference and additional examples.
 
+.. _cross-launcher-checkpoints:
+
+Cross-Launcher Checkpoints
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+Add ``synchronization`` to an object-form entry when all participating launchers must finish that step before any of them
+continues. Each launcher publishes the module's success or failure, waits for every expected participant to publish a terminal
+result, and only then applies its existing ``on_failure`` policy.
+
+.. code-block:: json
+
+     {
+         "participant_id": "slap2",
+         "synchronization_defaults": {
+             "coordination": "//allen/scratch/OpenScope/checkpoints",
+             "expected_participants": ["slap2", "behavior", "ophys"],
+             "timeout_seconds": 86400,
+             "retry_interval_seconds": 60,
+             "on_partner_failure": "fail",
+             "prompt_to_continue": true
+         },
+         "post_acquisition_pipeline": [
+             {
+                 "module_type": "launcher_module",
+                 "module_path": "session_archiver",
+                 "on_failure": "abort",
+                 "synchronization": {
+                     "checkpoint_id": "archive_complete"
+                 }
+             }
+         ]
+     }
+
+``participant_id`` is defined once per launcher. ``expected_participants`` defaults to every named launcher in the startup
+session-sync handshake, but can be overridden for a checkpoint that involves only a subset. A synchronized module normally
+needs only a ``checkpoint_id``; other module-level values override ``synchronization_defaults``.
+
+Synchronization fields:
+
+* ``coordination`` — ``"tcp"`` or a shared directory visible to every launcher.
+* ``checkpoint_id`` — unique identifier for this logical rendezvous within the session.
+* ``expected_participants`` — identical participant list on each launcher declaring this checkpoint.
+* ``prompt_to_continue`` — when true in an interactive Windows terminal, pressing ``C`` and confirming allows only that launcher
+    to stop waiting for missing participants. The published module result is retained, missing participants are not marked
+    successful, local module failures remain failures, and the decision is appended to
+    ``launcher_metadata/synchronization_overrides.jsonl``.
+
+Optional fields override top-level ``synchronization_defaults``. Built-in defaults are 86,400 seconds for
+``timeout_seconds``, 60 seconds for ``retry_interval_seconds``, and ``"fail"`` for ``on_partner_failure``.
+``on_partner_failure`` may be ``"fail"`` or ``"continue"`` and is interpreted locally; all launchers still wait for all
+participants even when one reports failure. A launcher's own module failure always remains a failure.
+
+The checkpoint name is independent of ``module_path``. For example, one launcher may declare ``postprocessing_ready`` after
+``handoff_to_analysis`` while another declares it after ``data_postprocessing``. Both wait at the named rendezvous even though
+the module names and pipeline positions differ.
+
+Before normal launcher activity, the existing session-sync handshake exchanges every launcher's ordered checkpoint plan. It
+rejects duplicate identities, unknown or missing participants, inconsistent settings, duplicate checkpoint IDs, TCP checkpoints
+without exactly one participating master, and cyclic ordering such as ``chk1 -> chk2`` on one launcher and ``chk2 -> chk1`` on
+another. Checkpoint-enabled launches therefore require ``session_sync_role`` and cannot bypass the startup handshake.
+
+Filesystem coordination stores one compact, atomically replaced JSON report per participant beneath
+``<coordination>/<session_uuid>/<checkpoint_id>``. TCP coordination reuses ``session_sync_role``, host, and port settings by
+default; ``role``, ``master_host``, ``bind_host``, and ``port`` may be overridden inside ``synchronization``. The master listens
+continuously while it is waiting at that checkpoint; slaves retry connections at ``retry_interval_seconds``. A slave that
+reaches a later checkpoint early retries when the master is still serving another checkpoint. Accepted reports remain valid if
+their TCP channel closes. TCP checkpoints are intentionally in-memory and require the checkpoint master process to remain
+running until release.
+
+Waiting output reports the checkpoint, elapsed time, status-check count, checked-in participants, and pending participants.
+Interactive output refreshes one line; durable logs are emitted when status changes or at a longer heartbeat interval to avoid
+log flooding.
+
 Example Complete Snippet:
 
 .. code-block:: json
@@ -314,7 +386,8 @@ Validation & Failure Behavior
 -----------------------------
 * Unknown ``{rig_param:<key>}`` placeholders raise a ``RuntimeError`` before execution.
 * Missing ``output_session_folder`` during expansion leads to unexpanded ``{session_folder}``. Ensure you run through the launcher lifecycle.
-* Any module failure is logged; pipeline continues unless critical semantics are enforced externally.
+* Any module failure is logged. ``on_failure`` controls whether the pipeline continues, aborts, or prompts after an optional
+    synchronization checkpoint has completed.
 
 Design Tips
 -----------

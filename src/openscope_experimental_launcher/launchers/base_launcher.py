@@ -117,6 +117,8 @@ from ..utils import git_manager
 from ..utils import param_utils 
 from ..utils import schema_validator
 from ..utils import session_sync as session_sync_utils
+from ..utils import checkpoint_sync
+from ..utils import checkpoint_plan
 from ..utils import github_issue_reporter
 from .. import __version__
 
@@ -415,11 +417,23 @@ class BaseLauncher:
     def _maybe_synchronize_session_name(self) -> None:
         """Launch master/slave session sync before folders/logging are created."""
 
+        local_checkpoint_plan = checkpoint_plan.collect_participant_plan(self.params)
         role = str(self.params.get("session_sync_role") or self.params.get("session_sync_mode") or "").strip().lower()
         if not role or role in {"", "disabled", "none"}:
+            if local_checkpoint_plan.checkpoints:
+                raise checkpoint_plan.CheckpointPlanError(
+                    "Pipeline synchronization checkpoints require session_sync_role "
+                    "so all launcher plans can be validated before acquisition"
+                )
             return
 
         allow_bypass = bool(self.params.get("session_sync_allow_bypass", True))
+        if local_checkpoint_plan.checkpoints and allow_bypass:
+            logging.info(
+                "Session sync bypass is disabled because synchronization checkpoints "
+                "require startup plan validation."
+            )
+            allow_bypass = False
         bypass_prompt = str(
             self.params.get(
                 "session_sync_bypass_prompt",
@@ -997,12 +1011,33 @@ class BaseLauncher:
             if session_folder:
                 merged.setdefault('output_session_folder', session_folder)
             if module_type == 'launcher_module':
-                ok = _invoke_launcher_module(module_path, merged)
+                module_ok = _invoke_launcher_module(module_path, merged)
             elif module_type == 'script_module':
-                ok = _invoke_script_module(module_path, merged)
+                module_ok = _invoke_script_module(module_path, merged)
             else:
                 logging.warning(f"Unknown module_type '{module_type}' in {stage_name} entry")
                 continue
+            ok = module_ok
+            synchronization = entry.get("synchronization")
+            if synchronization is not None:
+                try:
+                    outcome = checkpoint_sync.synchronize_checkpoint(
+                        synchronization,
+                        defaults=params.get("synchronization_defaults"),
+                        launcher_params=merged,
+                        module_path=str(module_path),
+                        module_success=module_ok,
+                        logger=logging.getLogger(__name__),
+                    )
+                    ok = outcome.effective_success
+                except Exception as exc:
+                    logging.exception(
+                        "%s checkpoint synchronization failed for %s: %s",
+                        stage_name,
+                        module_path,
+                        exc,
+                    )
+                    ok = False
             if not ok:
                 all_success = False
                 logging.error(f"{stage_name} step failed: {module_path}")
