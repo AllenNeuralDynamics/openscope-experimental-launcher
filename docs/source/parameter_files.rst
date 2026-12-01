@@ -146,7 +146,11 @@ Only experiment-specific overrides need to be included. They are passed to
    {
       "module_parameters": {
          "automatic_upload": true,
-         "user_email": "operator@alleninstitute.org",
+         "upload_script_args": {
+            "test_upload": true,
+            "validate_request": true,
+            "user_email": "operator@alleninstitute.org"
+         },
          "upload_transfer_settings": {
             "run_params": {
                "named_parameters": {"peakth": 7}
@@ -157,6 +161,16 @@ Only experiment-specific overrides need to be included. They are passed to
          }
       }
    }
+
+``upload_script_args`` is an optional mapping of keyword arguments forwarded
+directly to ``slap2_onprem_handling.upload_slap2.upload_session``. Supported
+keys are ``test_upload``, ``force``, ``project``, ``open_bucket``,
+``skip_codeocean_pipeline``, ``no_stim``, ``user_email``,
+``transfer_service_url``, ``dry_run``, ``validate_request``, and ``timeout_s``.
+Use ``dry_run`` for no-network request inspection, or combine ``test_upload``
+with ``validate_request`` to validate against the development service without
+creating a job. The legacy module-level ``user_email`` remains supported, but
+must not also appear in ``upload_script_args``.
 
 ``upload_transfer_settings`` may instead be a JSON file path. Relative paths
 are resolved from the directory containing the original parameter pack. Its

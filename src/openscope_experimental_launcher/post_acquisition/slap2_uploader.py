@@ -13,6 +13,20 @@ from typing import Any, Mapping
 
 LOG = logging.getLogger(__name__)
 
+_UPLOAD_SCRIPT_ARG_NAMES = {
+    "test_upload",
+    "force",
+    "project",
+    "open_bucket",
+    "skip_codeocean_pipeline",
+    "no_stim",
+    "user_email",
+    "transfer_service_url",
+    "dry_run",
+    "validate_request",
+    "timeout_s",
+}
+
 def _read_json_object(path: Path, *, label: str) -> dict[str, Any]:
     """Read a required JSON object with an actionable error message."""
     if not path.is_file():
@@ -46,6 +60,46 @@ def _resolve_upload_transfer_settings(
     return _read_json_object(
         settings_path.resolve(), label="upload transfer settings"
     )
+
+
+def _resolve_upload_script_args(
+    value: Any, *, legacy_user_email: Any
+) -> dict[str, Any]:
+    """Validate keyword arguments forwarded to ``upload_session``."""
+    if value is None:
+        args: dict[str, Any] = {}
+    elif isinstance(value, Mapping):
+        args = dict(value)
+    else:
+        raise TypeError("upload_script_args must be a JSON object")
+
+    unknown = sorted(set(args) - _UPLOAD_SCRIPT_ARG_NAMES)
+    if unknown:
+        raise ValueError(
+            "unsupported upload_script_args: " + ", ".join(unknown)
+        )
+    if legacy_user_email is not None:
+        if "user_email" in args:
+            raise ValueError(
+                "user_email must be configured either at module level or in "
+                "upload_script_args, not both"
+            )
+        args["user_email"] = legacy_user_email
+    user_email = args.get("user_email")
+    if user_email is not None and not isinstance(user_email, str):
+        raise TypeError("user_email must be a string when provided")
+
+    # Preserve the existing safe default while allowing an explicit override.
+    args.setdefault("force", False)
+    return args
+
+
+def _redacted_upload_script_args(args: Mapping[str, Any]) -> dict[str, Any]:
+    """Return upload arguments safe to include in the session log."""
+    redacted = dict(args)
+    if redacted.get("user_email") is not None:
+        redacted["user_email"] = "<configured>"
+    return redacted
 
 
 def _write_event(handle, message: str) -> None:
@@ -111,12 +165,12 @@ def run_post_acquisition(
             merged.get("upload_transfer_settings"),
             parameter_file_directory=merged.get("_parameter_file_directory"),
         )
+        upload_script_args = _resolve_upload_script_args(
+            merged.get("upload_script_args"),
+            legacy_user_email=merged.get("user_email"),
+        )
     except Exception as exc:  # noqa: BLE001 - configuration boundary
-        LOG.error("Invalid upload_transfer_settings: %s", exc, exc_info=True)
-        return 2
-    user_email = merged.get("user_email")
-    if user_email is not None and not isinstance(user_email, str):
-        LOG.error("user_email must be a string when provided")
+        LOG.error("Invalid SLAP2 upload configuration: %s", exc, exc_info=True)
         return 2
 
     upload_log = session_root / "launcher_metadata" / "upload.log"
@@ -134,8 +188,15 @@ def run_post_acquisition(
                         upload_transfer_settings, sort_keys=True, default=str
                     ),
                 )
-            if user_email:
-                _write_event(handle, "Transfer submitter email: <configured>")
+            _write_event(
+                handle,
+                "Upload script arguments: "
+                + json.dumps(
+                    _redacted_upload_script_args(upload_script_args),
+                    sort_keys=True,
+                    default=str,
+                ),
+            )
 
             with redirect_stdout(handle), redirect_stderr(handle):
                 from slap2_onprem_handling.upload_slap2 import (
@@ -154,13 +215,11 @@ def run_post_acquisition(
                 _write_event(handle, "Metadata generation and local validation completed")
 
                 _write_event(handle, "Transfer-service dispatch started")
-                upload_kwargs: dict[str, Any] = {"force": False}
+                upload_kwargs = dict(upload_script_args)
                 if upload_transfer_settings is not None:
                     upload_kwargs["upload_transfer_settings"] = (
                         upload_transfer_settings
                     )
-                if user_email is not None:
-                    upload_kwargs["user_email"] = user_email
                 result = upload_session(
                     session_root,
                     subject_id,

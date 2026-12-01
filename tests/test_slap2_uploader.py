@@ -176,6 +176,77 @@ def test_inline_upload_transfer_settings_are_forwarded_without_schema_duplicatio
     assert "operator@aind.org" not in log_text
 
 
+def test_upload_script_args_are_forwarded_and_sensitive_values_are_redacted(
+    tmp_path, monkeypatch
+):
+    archive_root, _ = _ready_session(tmp_path)
+    calls = _install_fake_onprem(monkeypatch)
+
+    result = slap2_uploader.run_post_acquisition(
+        {
+            "automatic_upload": True,
+            "upload_session_dir": str(archive_root),
+            "upload_script_args": {
+                "test_upload": True,
+                "validate_request": True,
+                "user_email": "operator@aind.org",
+                "timeout_s": 60,
+            },
+        }
+    )
+
+    assert result == 0
+    assert calls["upload"][3] == {
+        "force": False,
+        "test_upload": True,
+        "validate_request": True,
+        "user_email": "operator@aind.org",
+        "timeout_s": 60,
+    }
+    log_text = (archive_root / "launcher_metadata" / "upload.log").read_text(
+        encoding="utf-8"
+    )
+    assert '"test_upload": true' in log_text
+    assert '"user_email": "<configured>"' in log_text
+    assert "operator@aind.org" not in log_text
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_error"),
+    [
+        ({"upload_script_args": ["invalid"]}, "must be a JSON object"),
+        (
+            {"upload_script_args": {"session_path": "forbidden"}},
+            "unsupported upload_script_args: session_path",
+        ),
+        (
+            {
+                "user_email": "legacy@aind.org",
+                "upload_script_args": {"user_email": "nested@aind.org"},
+            },
+            "not both",
+        ),
+    ],
+)
+def test_invalid_upload_script_args_fail_before_metadata_generation(
+    tmp_path, monkeypatch, caplog, params, expected_error
+):
+    archive_root, _ = _ready_session(tmp_path)
+    calls = _install_fake_onprem(monkeypatch)
+
+    result = slap2_uploader.run_post_acquisition(
+        {
+            "automatic_upload": True,
+            "upload_session_dir": str(archive_root),
+            **params,
+        }
+    )
+
+    assert result == 2
+    assert calls == {}
+    assert expected_error in caplog.text
+
+
 def test_settings_path_is_resolved_relative_to_parameter_pack(tmp_path, monkeypatch):
     archive_root, _ = _ready_session(tmp_path)
     calls = _install_fake_onprem(monkeypatch)
