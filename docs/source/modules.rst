@@ -388,6 +388,10 @@ Example Complete Snippet:
 
 Validation & Failure Behavior
 -----------------------------
+* Before acquisition, the launcher validates every pre- and post-acquisition entry. Packaged ``launcher_module`` names must be
+    installed, ``script_module`` paths must exist in the configured repository, module paths must be nonempty, and module types
+    must be recognized. All configuration errors are reported together so a missing post-acquisition module is not discovered
+    after data collection.
 * Unknown ``{rig_param:<key>}`` placeholders raise a ``RuntimeError`` before execution.
 * Missing ``output_session_folder`` during expansion leads to unexpanded ``{session_folder}``. Ensure you run through the launcher lifecycle.
 * Any module failure is logged. ``on_failure`` controls whether the pipeline continues, aborts, or prompts after an optional

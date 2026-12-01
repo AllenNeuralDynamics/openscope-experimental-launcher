@@ -502,6 +502,99 @@ class BaseLauncher:
         session_name = f"{subject}_{date_time_offset.strftime('%Y-%m-%d_%H-%M-%S')}"
         logging.info("Using fallback session name: %s", session_name)
         return session_name
+
+    def _validate_pipeline_modules(self) -> None:
+        """Fail before acquisition when configured pipeline modules are unavailable."""
+        errors: list[str] = []
+        repository_path = git_manager.get_repository_path(self.params)
+
+        def _repository_module_exists(module_path: str) -> bool:
+            if not repository_path:
+                return False
+            candidate = os.path.join(
+                repository_path, module_path.replace("/", os.sep)
+            )
+            if os.path.isfile(candidate):
+                return True
+            target_name = os.path.basename(module_path)
+            if not target_name:
+                return False
+            for _root, _dirs, files in os.walk(repository_path):
+                if target_name in files:
+                    return True
+            return False
+
+        for pipeline_key in (
+            "pre_acquisition_pipeline",
+            "post_acquisition_pipeline",
+        ):
+            pipeline = self.params.get(pipeline_key, [])
+            if not isinstance(pipeline, list):
+                errors.append(f"{pipeline_key}: expected a list")
+                continue
+            package_stage = pipeline_key.removesuffix("_pipeline")
+            for index, raw_entry in enumerate(pipeline):
+                location = f"{pipeline_key}[{index}]"
+                if isinstance(raw_entry, str):
+                    module_type = "launcher_module"
+                    module_path = raw_entry
+                elif isinstance(raw_entry, dict):
+                    if raw_entry.get("type") == "repo_module":
+                        module_type = "script_module"
+                        module_path = raw_entry.get("repo_relative_path")
+                    else:
+                        module_type = raw_entry.get(
+                            "module_type", "launcher_module"
+                        )
+                        module_path = raw_entry.get("module_path")
+                else:
+                    errors.append(
+                        f"{location}: expected a module name or module object"
+                    )
+                    continue
+
+                if module_type not in {"launcher_module", "script_module"}:
+                    errors.append(
+                        f"{location}: unknown module_type {module_type!r}"
+                    )
+                    continue
+                if not isinstance(module_path, str) or not module_path.strip():
+                    errors.append(f"{location}: module_path is required")
+                    continue
+                module_path = module_path.strip()
+
+                if module_type == "launcher_module":
+                    qualified_name = (
+                        f"openscope_experimental_launcher.{package_stage}."
+                        f"{module_path}"
+                    )
+                    try:
+                        available = importlib.util.find_spec(qualified_name) is not None
+                    except (ImportError, AttributeError, ValueError):
+                        available = False
+                    if not available:
+                        errors.append(
+                            f"{location}: launcher module {module_path!r} "
+                            "is not installed"
+                        )
+                elif not repository_path:
+                    errors.append(
+                        f"{location}: script module {module_path!r} requires "
+                        "a configured repository"
+                    )
+                elif not _repository_module_exists(module_path):
+                    errors.append(
+                        f"{location}: script module {module_path!r} does not "
+                        f"exist under {repository_path}"
+                    )
+
+        if errors:
+            formatted = "\n".join(f"- {message}" for message in errors)
+            raise RuntimeError(
+                "Pipeline module validation failed before acquisition:\n"
+                f"{formatted}"
+            )
+        logging.info("Validated all configured pipeline modules")
     
     def determine_output_session_folder(self) -> Optional[str]:
         """
@@ -1309,6 +1402,10 @@ class BaseLauncher:
 
             # Resolve placeholders now that session metadata is available
             self._expand_parameter_placeholders(self.params)
+
+            # Resolve every pipeline module before acquisition so a missing
+            # post-acquisition module cannot be discovered after data collection.
+            self._validate_pipeline_modules()
 
             # Set up logging and metadata
             if output_session_folder:
