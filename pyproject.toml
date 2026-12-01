@@ -23,7 +23,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Medical Science Apps."
 ]
 readme = "README.md"
-version = "0.2.57"
+version = "0.2.58"
 
 dependencies = [
     'pandas',
