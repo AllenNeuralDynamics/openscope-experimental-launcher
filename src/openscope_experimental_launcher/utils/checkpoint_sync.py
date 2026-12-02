@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import socket
@@ -847,28 +848,64 @@ def _tcp_slave(
             last_error = exc
             now = time.monotonic()
             if now >= next_connection_log:
-                logger.warning(
-                    "Checkpoint %s waiting for TCP master %s:%s: %s",
+                logger.info(
+                    "Checkpoint %s TCP master %s:%s is not available yet; retrying",
                     config.checkpoint_id,
                     config.master_host,
                     config.port,
-                    exc,
                 )
                 next_connection_log = now + max(
                     config.retry_interval_seconds, 300.0
                 )
-            else:
-                logger.debug("Checkpoint TCP retry failed: %s", exc)
+            logger.debug("Checkpoint TCP connection attempt failed: %s", exc)
         finally:
             if channel is not None:
                 channel.close()
         remaining = deadline - time.monotonic()
         if remaining > 0:
-            time.sleep(min(config.retry_interval_seconds, remaining))
+            _wait_for_tcp_retry(
+                checkpoint_id=config.checkpoint_id,
+                master_host=config.master_host,
+                port=config.port,
+                delay_seconds=min(config.retry_interval_seconds, remaining),
+                deadline=deadline,
+            )
     raise TimeoutError(
         f"Checkpoint {config.checkpoint_id!r} timed out connecting to TCP master "
         f"{config.master_host}:{config.port}: {last_error}"
     )
+
+
+def _wait_for_tcp_retry(
+    *,
+    checkpoint_id: str,
+    master_host: str,
+    port: int,
+    delay_seconds: float,
+    deadline: float,
+) -> None:
+    """Wait between connection attempts with a live interactive countdown."""
+    if delay_seconds <= 0:
+        return
+    interactive = bool(getattr(sys.stdout, "isatty", lambda: False)())
+    retry_at = min(time.monotonic() + delay_seconds, deadline)
+    last_message = ""
+    while True:
+        remaining = retry_at - time.monotonic()
+        if remaining <= 0:
+            break
+        if interactive:
+            seconds = max(1, math.ceil(remaining))
+            message = (
+                f"Checkpoint {checkpoint_id!r}: TCP master "
+                f"{master_host}:{port} is not available; retrying in {seconds}s"
+            )
+            padding = " " * max(len(last_message) - len(message), 0)
+            print("\r" + message + padding, end="", flush=True)
+            last_message = message
+        time.sleep(min(1.0, remaining))
+    if interactive and last_message:
+        print("\r" + (" " * len(last_message)) + "\r", end="", flush=True)
 
 
 def _send_progress(

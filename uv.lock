@@ -2911,6 +2911,7 @@ dependencies = [
     { name = "pywin32", marker = "sys_platform == 'win32'" },
     { name = "pyyaml" },
     { name = "requests" },
+    { name = "slap2-onprem-handling", extra = ["upload"] },
     { name = "toml" },
 ]
 
@@ -2939,7 +2940,6 @@ matlab = [
 ]
 slap2 = [
     { name = "pyqt5-qt5", marker = "sys_platform == 'win32'" },
-    { name = "slap2-onprem-handling", extra = ["upload"] },
 ]
 
 [package.metadata]
@@ -2966,7 +2966,7 @@ requires-dist = [
     { name = "pywin32", marker = "sys_platform == 'win32'" },
     { name = "pyyaml" },
     { name = "requests" },
-    { name = "slap2-onprem-handling", extras = ["upload"], marker = "extra == 'slap2'", git = "https://github.com/AllenNeuralDynamics/slap2_onprem_handling?rev=main" },
+    { name = "slap2-onprem-handling", extras = ["upload"], git = "https://github.com/AllenNeuralDynamics/slap2_onprem_handling?rev=main" },
     { name = "sphinx", marker = "extra == 'dev'" },
     { name = "toml" },
 ]

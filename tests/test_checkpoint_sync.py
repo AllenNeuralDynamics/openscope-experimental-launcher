@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import io
 import logging
 from pathlib import Path
 import socket
@@ -435,6 +436,39 @@ def test_tcp_slave_can_start_before_master_and_both_receive_results():
     assert results["master"].checkpoint_success is True
     assert results["slave"].reports["master"].status == "success"
     assert results["slave"].reports["slave"].status == "failure"
+
+
+def test_tcp_retry_wait_displays_countdown_without_timeout_wording(monkeypatch):
+    class InteractiveOutput(io.StringIO):
+        def isatty(self):
+            return True
+
+    output = InteractiveOutput()
+    clock = {"value": 100.0}
+
+    monkeypatch.setattr(checkpoint_sync.sys, "stdout", output)
+    monkeypatch.setattr(
+        checkpoint_sync.time, "monotonic", lambda: clock["value"]
+    )
+    monkeypatch.setattr(
+        checkpoint_sync.time,
+        "sleep",
+        lambda seconds: clock.__setitem__("value", clock["value"] + seconds),
+    )
+
+    checkpoint_sync._wait_for_tcp_retry(
+        checkpoint_id="archives-complete",
+        master_host="10.128.53.175",
+        port=50091,
+        delay_seconds=3,
+        deadline=110,
+    )
+
+    display = output.getvalue()
+    assert "retrying in 3s" in display
+    assert "retrying in 2s" in display
+    assert "retrying in 1s" in display
+    assert "timed out" not in display
 
 
 def test_tcp_master_times_out_when_slave_never_reports():

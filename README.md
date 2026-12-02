@@ -15,16 +15,16 @@ Reproducible install (recommended — uses the committed `uv.lock` so every
 machine gets identical dependency versions):
 
 ```bash
-uv sync                      # launcher only
-uv sync --extra slap2        # SLAP2 rigs: adds the metadata editor (slap2_onprem_handling)
+uv sync                      # launcher, including the SLAP2 metadata editor and uploader
+uv sync --extra slap2        # supported compatibility command for existing SLAP2 rigs
 uv sync --extra dev          # development: adds test/lint tooling
 ```
 
 Plain pip continues to work (unlocked — versions resolve fresh):
 
 ```bash
-pip install -e .
-pip install -e ".[slap2]"    # SLAP2 rigs
+pip install -e .             # includes the SLAP2 metadata editor and uploader
+pip install -e ".[slap2]"    # supported compatibility command for existing SLAP2 rigs
 ```
 
 To update the pinned `slap2_onprem_handling` commit after it changes upstream:
