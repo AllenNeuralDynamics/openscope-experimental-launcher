@@ -359,7 +359,6 @@ class _WaitProgress:
         ] | None = None
         self._next_heartbeat = self.started
         self._interactive = bool(getattr(sys.stdout, "isatty", lambda: False)())
-        self._last_message = ""
 
     def update(
         self, reports: Mapping[str, CheckpointReport | str]
@@ -391,11 +390,12 @@ class _WaitProgress:
             f"failed: {_names(failures)} | pending: {_names(pending)} | "
             f"Status checks: {self.check_count} | {elapsed}"
         )
-        if self._interactive:
+        if self._interactive and state != self._last_state:
             display_message = (
                 f"Checkpoint {self.config.checkpoint_id!r} | "
                 f"{len(checked_in)}/{len(self.config.expected_participants)} | "
-                f"failed: {_names(failures)} | waiting: {_names(pending)} | {elapsed}"
+                f"checked in: {_names(checked_in)} | failed: {_names(failures)} | "
+                f"waiting: {_names(pending)}"
             )
             destination = (
                 f" to {self.next_step!r}" if self.next_step else ""
@@ -409,9 +409,7 @@ class _WaitProgress:
                 if self.config.prompt_to_continue
                 else ""
             )
-            self._last_message = _render_status_line(
-                display_message + suffix, self._last_message
-            )
+            print(display_message + suffix, flush=True)
         if state != self._last_state or now >= self._next_heartbeat:
             if self._interactive:
                 self.logger.debug(message)
@@ -433,9 +431,7 @@ class _WaitProgress:
         return False, pending
 
     def finish_line(self) -> None:
-        if self._interactive and self._last_message:
-            print()
-            self._last_message = ""
+        return
 
 
 def _default_continue_prompt(
@@ -638,6 +634,11 @@ def _render_status_line(message: str, previous: str = "") -> str:
     padding = " " * max(len(previous) - len(rendered), 0)
     print("\r" + rendered + padding, end="", flush=True)
     return rendered
+
+
+def _clear_status_line(previous: str) -> None:
+    if previous:
+        print("\r" + (" " * len(previous)) + "\r", end="", flush=True)
 
 
 def synchronize_checkpoint(
@@ -1272,13 +1273,27 @@ def _tcp_slave(
                 channel.close()
         remaining = deadline - time.monotonic()
         if remaining > 0:
-            _wait_for_tcp_retry(
+            retry_pending: tuple[str, ...] = ()
+
+            def _poll_continue() -> bool:
+                nonlocal retry_pending
+                continued, retry_pending = progress.update(observed_reports)
+                return continued
+
+            if _wait_for_tcp_retry(
                 checkpoint_id=config.checkpoint_id,
                 master_host=config.master_host,
                 port=config.port,
                 delay_seconds=min(config.retry_interval_seconds, remaining),
                 deadline=deadline,
-            )
+                continue_poll=_poll_continue,
+            ):
+                _record_operator_continue(config, retry_pending, progress, logger)
+                return _SynchronizationResult(
+                    {config.participant_id: report},
+                    operator_continued=True,
+                    pending_participants=retry_pending,
+                )
     raise TimeoutError(
         f"Checkpoint {config.checkpoint_id!r} timed out connecting to TCP master "
         f"{config.master_host}:{config.port}: {last_error}"
@@ -1292,10 +1307,11 @@ def _wait_for_tcp_retry(
     port: int,
     delay_seconds: float,
     deadline: float,
-) -> None:
+    continue_poll: Callable[[], bool] | None = None,
+) -> bool:
     """Wait between connection attempts with a live interactive countdown."""
     if delay_seconds <= 0:
-        return
+        return False
     interactive = bool(getattr(sys.stdout, "isatty", lambda: False)())
     retry_at = min(time.monotonic() + delay_seconds, deadline)
     last_message = ""
@@ -1303,6 +1319,10 @@ def _wait_for_tcp_retry(
         remaining = retry_at - time.monotonic()
         if remaining <= 0:
             break
+        _clear_status_line(last_message)
+        last_message = ""
+        if continue_poll is not None and continue_poll():
+            return True
         if interactive:
             seconds = max(1, math.ceil(remaining))
             message = (
@@ -1311,8 +1331,8 @@ def _wait_for_tcp_retry(
             )
             last_message = _render_status_line(message, last_message)
         time.sleep(min(1.0, remaining))
-    if interactive and last_message:
-        print("\r" + (" " * len(last_message)) + "\r", end="", flush=True)
+    _clear_status_line(last_message)
+    return False
 
 
 def _response_timeout(config: CheckpointConfig, *, deadline: float) -> float:

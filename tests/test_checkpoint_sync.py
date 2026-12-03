@@ -694,7 +694,47 @@ def test_tcp_retry_wait_displays_countdown_without_timeout_wording(monkeypatch):
     assert "timed out" not in display
 
 
-def test_interactive_checkpoint_progress_refreshes_one_line(monkeypatch):
+def test_tcp_retry_wait_clears_countdown_before_continue_prompt(monkeypatch):
+    class InteractiveOutput(io.StringIO):
+        def isatty(self):
+            return True
+
+    output = InteractiveOutput()
+    clock = {"value": 100.0}
+    polls = 0
+
+    monkeypatch.setattr(checkpoint_sync.sys, "stdout", output)
+    monkeypatch.setattr(
+        checkpoint_sync.time, "monotonic", lambda: clock["value"]
+    )
+    monkeypatch.setattr(
+        checkpoint_sync.time,
+        "sleep",
+        lambda seconds: clock.__setitem__("value", clock["value"] + seconds),
+    )
+
+    def continue_poll():
+        nonlocal polls
+        polls += 1
+        if polls == 2:
+            print("Confirmation prompt [y/N] ", end="")
+            return True
+        return False
+
+    continued = checkpoint_sync._wait_for_tcp_retry(
+        checkpoint_id="archives-complete",
+        master_host="10.128.53.175",
+        port=50091,
+        delay_seconds=3,
+        deadline=110,
+        continue_poll=continue_poll,
+    )
+
+    assert continued is True
+    assert output.getvalue().endswith("Confirmation prompt [y/N] ")
+
+
+def test_interactive_checkpoint_progress_prints_only_state_changes(monkeypatch):
     class InteractiveOutput(io.StringIO):
         def isatty(self):
             return True
@@ -714,14 +754,15 @@ def test_interactive_checkpoint_progress_refreshes_one_line(monkeypatch):
     progress = checkpoint_sync._WaitProgress(config, LOGGER, None, None)
 
     progress.update({"master": "failure"})
+    progress.update({"master": "failure"})
     progress.update({"master": "failure", "slave": "success"})
 
     display = output.getvalue()
-    assert display.count("\r") == 2
-    assert "\n" not in display
+    assert "\r" not in display
+    assert display.count("\n") == 2
     assert "failed: master" in display
     progress.finish_line()
-    assert output.getvalue().count("\n") == 1
+    assert output.getvalue().count("\n") == 2
 
 
 def test_tcp_slave_resends_failure_report_when_acknowledgement_is_missing():

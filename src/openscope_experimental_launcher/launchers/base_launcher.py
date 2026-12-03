@@ -949,6 +949,15 @@ class BaseLauncher:
             value = str(raw).strip().lower()
             return value or "continue"
 
+        def _module_result_succeeded(result: Any) -> bool:
+            if result is None:
+                return True
+            if isinstance(result, bool):
+                return result
+            if isinstance(result, (int, float)):
+                return result == 0
+            return True
+
         def _invoke_launcher_module(mod_name: str, merged_params: dict) -> bool:
             try:
                 logging.info(f"{stage_name} launcher module: {mod_name}")
@@ -990,7 +999,7 @@ class BaseLauncher:
                     first_two = [p.name for p in params_list][:2]
                     if first_two in (["param_source", "overrides"], ["param_file", "overrides"]):
                         result = func(merged_params, None)
-                        return result in (None, 0, True)
+                        return _module_result_succeeded(result)
 
                     # Map by parameter names.
                     call_kwargs = {}
@@ -1007,13 +1016,7 @@ class BaseLauncher:
                         else:
                             call_kwargs[p.name] = None
                     result = func(**call_kwargs)
-                if result is None:
-                    return True
-                if isinstance(result, bool):
-                    return result
-                if isinstance(result, (int, float)):
-                    return result == 0
-                return True
+                return _module_result_succeeded(result)
             except Exception as e:
                 logging.exception(f"Launcher module error {mod_name}: {e}")
                 return False
@@ -1094,7 +1097,7 @@ class BaseLauncher:
                         else:
                             ordered.append(None if p.default is inspect._empty else p.default)
                     result = func(*ordered)
-                return result in (None, 0, True)
+                return _module_result_succeeded(result)
             except Exception as e:
                 logging.exception(f"Script module error {path_in_repo}: {e}")
                 return False
