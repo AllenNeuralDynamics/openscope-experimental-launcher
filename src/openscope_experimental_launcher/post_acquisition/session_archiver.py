@@ -925,9 +925,11 @@ def run_post_acquisition(
 
     params.pop("prompt_func", None)
 
-    archive_id = params.get("archive_id")
+    archive_id = params.get("archive_id") or params.get("participant_id")
     if not isinstance(archive_id, str) or not archive_id.strip():
-        LOG.error("Parameter 'archive_id' is required for session archiving")
+        LOG.error(
+            "Session archiving requires 'archive_id' or launcher 'participant_id'"
+        )
         return 2
     params["archive_id"] = archive_id.strip()
 

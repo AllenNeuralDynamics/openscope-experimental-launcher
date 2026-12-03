@@ -498,6 +498,51 @@ def test_dry_run_returns_success_without_copying_files(tmp_path):
     assert not (network_dir / "file.dat").exists()
 
 
+def test_archive_id_defaults_to_participant_id(tmp_path):
+    session_dir = tmp_path / "session"
+    network_dir = tmp_path / "network"
+    backup_dir = tmp_path / "backup"
+    session_dir.mkdir()
+    (session_dir / "file.dat").write_bytes(b"data")
+
+    exit_code = session_archiver.run_post_acquisition(
+        {
+            "session_dir": str(session_dir),
+            "network_dir": str(network_dir),
+            "backup_dir": str(backup_dir),
+            "session_uuid": "session-test",
+            "participant_id": "behavior",
+            "dry_run": True,
+            "copy_to_backup": False,
+            "prompt_func": _default_prompt,
+        }
+    )
+
+    manifest = json.loads(
+        (session_dir / "launcher_metadata" / "session_archiver_manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert exit_code == 0
+    assert manifest["archive_id"] == "behavior"
+
+
+def test_archive_identity_is_required(tmp_path):
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+
+    exit_code = session_archiver.run_post_acquisition(
+        {
+            "session_dir": str(session_dir),
+            "network_dir": str(tmp_path / "network"),
+            "backup_dir": str(tmp_path / "backup"),
+            "prompt_func": _default_prompt,
+        }
+    )
+
+    assert exit_code == 2
+
+
 def test_atomic_manifest_write_retries_without_deleting_existing(
     tmp_path, monkeypatch
 ):
