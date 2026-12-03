@@ -15,6 +15,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import shutil
 import socket
 import sys
 import tempfile
@@ -128,8 +129,6 @@ class CheckpointConfig:
             raise CheckpointConfigurationError(
                 "on_partner_failure must be 'fail' or 'continue'"
             )
-        prompt_to_continue = _boolean(merged, "prompt_to_continue", default=False)
-
         raw_validated_plan = launcher_params.get("_validated_synchronization_plan")
         if isinstance(raw_validated_plan, Mapping):
             raw_checkpoints = raw_validated_plan.get("checkpoints")
@@ -194,6 +193,12 @@ class CheckpointConfig:
                     raise CheckpointConfigurationError(
                         "TCP slave synchronization requires master_host"
                     )
+
+        prompt_to_continue = _boolean(
+            merged,
+            "prompt_to_continue",
+            default=coordination.casefold() == "tcp",
+        )
 
         return cls(
             coordination=coordination,
@@ -296,6 +301,7 @@ class CheckpointOutcome:
     reports: Mapping[str, CheckpointReport]
     operator_continued: bool = False
     pending_participants: tuple[str, ...] = ()
+    unacknowledged_releases: tuple[str, ...] = ()
 
     @property
     def partner_failures(self) -> tuple[str, ...]:
@@ -329,6 +335,7 @@ class _SynchronizationResult:
     reports: Mapping[str, CheckpointReport]
     operator_continued: bool = False
     pending_participants: tuple[str, ...] = ()
+    unacknowledged_releases: tuple[str, ...] = ()
 
 
 class _WaitProgress:
@@ -347,12 +354,15 @@ class _WaitProgress:
         self.next_step = next_step
         self.started = time.monotonic()
         self.check_count = 0
-        self._last_state: tuple[tuple[str, ...], tuple[str, ...]] | None = None
+        self._last_state: tuple[
+            tuple[str, ...], tuple[str, ...], tuple[str, ...]
+        ] | None = None
         self._next_heartbeat = self.started
         self._interactive = bool(getattr(sys.stdout, "isatty", lambda: False)())
+        self._last_message = ""
 
     def update(
-        self, reports: Mapping[str, CheckpointReport]
+        self, reports: Mapping[str, CheckpointReport | str]
     ) -> tuple[bool, tuple[str, ...]]:
         self.check_count += 1
         checked_in = tuple(
@@ -365,26 +375,48 @@ class _WaitProgress:
             for participant in self.config.expected_participants
             if participant not in reports
         )
+        failures = tuple(
+            participant
+            for participant in self.config.expected_participants
+            if participant in reports
+            and _report_status(reports[participant]) == "failure"
+        )
         now = time.monotonic()
         elapsed = _format_elapsed(now - self.started)
-        state = (checked_in, pending)
+        state = (checked_in, pending, failures)
         message = (
-            f"Waiting at sync checkpoint {self.config.checkpoint_id!r}. "
-            f"Status checks: {self.check_count}; elapsed: {elapsed}; "
-            f"checked in: {_names(checked_in)}; pending: {_names(pending)}"
+            f"Waiting at sync checkpoint {self.config.checkpoint_id!r} | "
+            f"reported {len(checked_in)}/{len(self.config.expected_participants)} | "
+            f"checked in: {_names(checked_in)} | "
+            f"failed: {_names(failures)} | pending: {_names(pending)} | "
+            f"Status checks: {self.check_count} | {elapsed}"
         )
         if self._interactive:
+            display_message = (
+                f"Checkpoint {self.config.checkpoint_id!r} | "
+                f"{len(checked_in)}/{len(self.config.expected_participants)} | "
+                f"failed: {_names(failures)} | waiting: {_names(pending)} | {elapsed}"
+            )
             destination = (
                 f" to {self.next_step!r}" if self.next_step else ""
             )
             suffix = (
-                f"; press C to continue{destination} without pending participants"
+                (
+                    "; press C to proceed independently past this checkpoint"
+                    if self.config.role == "slave"
+                    else f"; press C to abandon pending launchers and continue{destination}"
+                )
                 if self.config.prompt_to_continue
                 else ""
             )
-            print("\r" + message + suffix, end="", flush=True)
+            self._last_message = _render_status_line(
+                display_message + suffix, self._last_message
+            )
         if state != self._last_state or now >= self._next_heartbeat:
-            self.logger.warning(message)
+            if self._interactive:
+                self.logger.debug(message)
+            else:
+                self.logger.warning(message)
             self._last_state = state
             self._next_heartbeat = now + max(
                 self.config.retry_interval_seconds, 300.0
@@ -401,14 +433,16 @@ class _WaitProgress:
         return False, pending
 
     def finish_line(self) -> None:
-        if self._interactive:
+        if self._interactive and self._last_message:
             print()
+            self._last_message = ""
 
 
 def _default_continue_prompt(
     checkpoint_id: str,
     pending: tuple[str, ...],
     next_step: str | None,
+    role: str | None,
 ) -> bool:
     """Poll Windows console input and confirm a requested local continuation."""
     if not bool(getattr(sys.stdin, "isatty", lambda: False)()):
@@ -422,7 +456,9 @@ def _default_continue_prompt(
     key = msvcrt.getwch().casefold()
     if key != "c":
         return False
-    answer = input(_continue_confirmation_message(checkpoint_id, pending, next_step))
+    answer = input(
+        _continue_confirmation_message(checkpoint_id, pending, next_step, role)
+    )
     return answer.strip().casefold() == "y"
 
 
@@ -430,13 +466,71 @@ def _continue_confirmation_message(
     checkpoint_id: str,
     pending: tuple[str, ...],
     next_step: str | None,
+    role: str | None = None,
 ) -> str:
+    if role == "slave":
+        return (
+            f"\nCheckpoint {checkpoint_id!r} is still waiting for the master. "
+            "Stop waiting and proceed past this checkpoint? This checkpoint "
+            "will use only this launcher's local success status; other "
+            "launchers' statuses are unknown. Normal synchronization will be "
+            "attempted again at the next checkpoint. [y/N] "
+        )
     destination = (
-        f" and proceed to {next_step!r}" if next_step else ""
+        f" and continue to {next_step!r}" if next_step else ""
     )
+    if role == "master":
+        names = ", ".join(pending)
+        return (
+            f"\nCheckpoint {checkpoint_id!r} is still waiting for {names}. "
+            f"Abandon pending launchers ({names}){destination}? They will not "
+            "receive a coordinated release and may remain blocked until they "
+            "override this checkpoint or time out. Normal synchronization will "
+            "be attempted again at the next checkpoint. [y/N] "
+        )
     return (
         f"\nCheckpoint {checkpoint_id!r} is still waiting for "
-        f"{', '.join(pending)}. Stop waiting{destination}? [y/N] "
+        f"{', '.join(pending)}. Proceed without {', '.join(pending)}"
+        f"{destination}? [y/N] "
+    )
+
+
+def _default_release_continue_prompt(
+    checkpoint_id: str,
+    participants: tuple[str, ...],
+    next_step: str | None,
+) -> bool:
+    """Poll Windows console input for a release-acknowledgement override."""
+    if not bool(getattr(sys.stdin, "isatty", lambda: False)()):
+        return False
+    try:
+        import msvcrt
+    except ImportError:
+        return False
+    if not msvcrt.kbhit():
+        return False
+    key = msvcrt.getwch().casefold()
+    if key != "c":
+        return False
+    answer = input(
+        _release_continue_confirmation_message(
+            checkpoint_id, participants, next_step
+        )
+    )
+    return answer.strip().casefold() == "y"
+
+
+def _release_continue_confirmation_message(
+    checkpoint_id: str,
+    participants: tuple[str, ...],
+    next_step: str | None,
+) -> str:
+    destination = f" and continue to {next_step!r}" if next_step else ""
+    names = ", ".join(participants)
+    return (
+        f"\nCheckpoint {checkpoint_id!r} has not received release acknowledgement "
+        f"from {names}. Proceed{destination}? {names} may remain blocked or time "
+        "out. [y/N] "
     )
 
 
@@ -455,11 +549,58 @@ def _record_operator_continue(
         "next_step": progress.next_step,
         "status_checks": progress.check_count,
         "elapsed_seconds": round(time.monotonic() - progress.started, 3),
+        "coordination_role": config.role,
+        "override_scope": "current_checkpoint",
+    }
+    if config.role == "slave":
+        logger.warning(
+            "Operator proceeded independently past checkpoint %s using only "
+            "the local success status; other launcher statuses are unknown",
+            config.checkpoint_id,
+        )
+    else:
+        logger.warning(
+            "Operator abandoned pending launchers at checkpoint %s: %s",
+            config.checkpoint_id,
+            _names(pending),
+        )
+    if not config.output_session_folder:
+        return
+    audit_path = (
+        Path(config.output_session_folder)
+        / "launcher_metadata"
+        / "synchronization_overrides.jsonl"
+    )
+    try:
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        with audit_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, separators=(",", ":")) + "\n")
+    except OSError as exc:
+        logger.error("Could not write synchronization override audit: %s", exc)
+
+
+def _record_release_override(
+    config: CheckpointConfig,
+    participants: tuple[str, ...],
+    progress: _WaitProgress,
+    logger: logging.Logger,
+) -> None:
+    payload = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "override_type": "release_acknowledgement",
+        "session_uuid": config.session_uuid,
+        "checkpoint_id": config.checkpoint_id,
+        "participant_id": config.participant_id,
+        "unacknowledged_releases": list(participants),
+        "next_step": progress.next_step,
+        "status_checks": progress.check_count,
+        "elapsed_seconds": round(time.monotonic() - progress.started, 3),
     }
     logger.warning(
-        "Operator continued past checkpoint %s with pending participants: %s",
+        "Operator continued past checkpoint %s without release acknowledgement "
+        "from: %s",
         config.checkpoint_id,
-        _names(pending),
+        _names(participants),
     )
     if not config.output_session_folder:
         return
@@ -487,6 +628,18 @@ def _names(values: tuple[str, ...]) -> str:
     return ", ".join(values) if values else "none"
 
 
+def _report_status(report: CheckpointReport | str) -> str:
+    return report.status if isinstance(report, CheckpointReport) else str(report)
+
+
+def _render_status_line(message: str, previous: str = "") -> str:
+    width = max(shutil.get_terminal_size(fallback=(120, 24)).columns - 1, 20)
+    rendered = message if len(message) <= width else message[: max(width - 3, 1)] + "..."
+    padding = " " * max(len(previous) - len(rendered), 0)
+    print("\r" + rendered + padding, end="", flush=True)
+    return rendered
+
+
 def synchronize_checkpoint(
     settings: Mapping[str, Any],
     *,
@@ -506,18 +659,25 @@ def synchronize_checkpoint(
         config, module_path=module_path, module_success=module_success
     )
     logger.info(
-        "Entering checkpoint %s as %s (%s)",
+        "Prepared checkpoint %s report for %s (%s)",
         config.checkpoint_id,
         config.participant_id,
         report.status,
     )
     prompt = continue_prompt or (
         lambda checkpoint_id, pending: _default_continue_prompt(
-            checkpoint_id, pending, next_step
+            checkpoint_id, pending, next_step, config.role
+        )
+    )
+    release_prompt = continue_prompt or (
+        lambda checkpoint_id, participants: _default_release_continue_prompt(
+            checkpoint_id, participants, next_step
         )
     )
     if config.uses_tcp:
-        result = _synchronize_tcp(config, report, logger, prompt, next_step)
+        result = _synchronize_tcp(
+            config, report, logger, prompt, release_prompt, next_step
+        )
     else:
         result = _synchronize_filesystem(
             config,
@@ -531,7 +691,21 @@ def synchronize_checkpoint(
         reports=result.reports,
         operator_continued=result.operator_continued,
         pending_participants=result.pending_participants,
+        unacknowledged_releases=result.unacknowledged_releases,
     )
+    if outcome.operator_continued:
+        logger.warning(
+            "Checkpoint %s is incomplete by operator override; missing: %s",
+            config.checkpoint_id,
+            _names(outcome.pending_participants),
+        )
+    if outcome.unacknowledged_releases:
+        logger.warning(
+            "Checkpoint %s completed by operator override without release "
+            "acknowledgement from: %s",
+            config.checkpoint_id,
+            _names(outcome.unacknowledged_releases),
+        )
     if outcome.partner_failures:
         log = logger.error if config.on_partner_failure == "fail" else logger.warning
         log(
@@ -540,7 +714,7 @@ def synchronize_checkpoint(
             ", ".join(outcome.partner_failures),
             config.on_partner_failure,
         )
-    else:
+    elif not outcome.operator_continued and not outcome.unacknowledged_releases:
         logger.info("Checkpoint %s completed", config.checkpoint_id)
     return outcome
 
@@ -648,10 +822,18 @@ def _synchronize_tcp(
     report: CheckpointReport,
     logger: logging.Logger,
     continue_prompt: Callable[[str, tuple[str, ...]], bool] | None,
+    release_continue_prompt: Callable[[str, tuple[str, ...]], bool] | None,
     next_step: str | None,
 ) -> _SynchronizationResult:
     if config.role == "master":
-        return _tcp_master(config, report, logger, continue_prompt, next_step)
+        return _tcp_master(
+            config,
+            report,
+            logger,
+            continue_prompt,
+            release_continue_prompt,
+            next_step,
+        )
     return _tcp_slave(config, report, logger, continue_prompt, next_step)
 
 
@@ -660,6 +842,7 @@ def _tcp_master(
     report: CheckpointReport,
     logger: logging.Logger,
     continue_prompt: Callable[[str, tuple[str, ...]], bool] | None,
+    release_continue_prompt: Callable[[str, tuple[str, ...]], bool] | None,
     next_step: str | None,
 ) -> _SynchronizationResult:
     assert config.port is not None
@@ -678,8 +861,15 @@ def _tcp_master(
             continued, pending = progress.update(results)
             if continued:
                 _record_operator_continue(config, pending, progress, logger)
-                return _SynchronizationResult(
+                return _complete_tcp_master(
+                    config,
                     results,
+                    channels,
+                    progress,
+                    logger,
+                    server,
+                    deadline,
+                    release_continue_prompt,
                     operator_continued=True,
                     pending_participants=pending,
                 )
@@ -730,6 +920,12 @@ def _tcp_master(
                 results[candidate.participant_id] = candidate
                 channels[candidate.participant_id] = channel
                 channel.send({"type": "report_accepted"})
+                logger.info(
+                    "Checkpoint %s accepted %s report from %s",
+                    config.checkpoint_id,
+                    candidate.status,
+                    candidate.participant_id,
+                )
             except Exception as exc:
                 try:
                     channel.send({"type": "error", "reason": str(exc)})
@@ -739,33 +935,186 @@ def _tcp_master(
                     logger.warning("Rejected checkpoint connection: %s", exc)
                 continue
 
-        progress.finish_line()
-        complete = {
-            "type": "checkpoint_complete",
-            "reports": {
-                participant: results[participant].to_dict()
-                for participant in config.expected_participants
-            },
-        }
-        _send_to_channels(channels, complete, logger)
-        for participant, channel in tuple(channels.items()):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"Checkpoint {config.checkpoint_id!r} timed out waiting for acknowledgements"
-                )
-            acknowledgement = channel.receive(remaining)
-            if acknowledgement.get("type") != "checkpoint_ack":
-                raise CheckpointProtocolError(
-                    f"Participant {participant!r} did not acknowledge checkpoint"
-                )
-        for channel in channels.values():
-            channel.send({"type": "checkpoint_release"})
-        return _SynchronizationResult(results)
+        return _complete_tcp_master(
+            config,
+            results,
+            channels,
+            progress,
+            logger,
+            server,
+            deadline,
+            release_continue_prompt,
+        )
     finally:
         for channel in channels.values():
             channel.close()
         server.close()
+
+
+def _complete_tcp_master(
+    config: CheckpointConfig,
+    results: Mapping[str, CheckpointReport],
+    channels: dict[str, JsonChannel],
+    progress: _WaitProgress,
+    logger: logging.Logger,
+    server: socket.socket,
+    deadline: float,
+    release_continue_prompt: Callable[[str, tuple[str, ...]], bool] | None,
+    *,
+    operator_continued: bool = False,
+    pending_participants: tuple[str, ...] = (),
+) -> _SynchronizationResult:
+    progress.finish_line()
+    complete: dict[str, Any] = {
+        "type": "checkpoint_complete",
+        "reports": {
+            participant: results[participant].to_dict()
+            for participant in config.expected_participants
+            if participant in results
+        },
+        "operator_continued": operator_continued,
+        "pending_participants": list(pending_participants),
+    }
+    awaiting_release = {
+        participant
+        for participant in results
+        if participant != config.participant_id
+    }
+    release_deadline = max(
+        deadline,
+        time.monotonic() + max(min(config.retry_interval_seconds, 10.0), 1.0),
+    )
+    next_release_status = time.monotonic()
+    while awaiting_release:
+        for participant in tuple(awaiting_release):
+            channel = channels.get(participant)
+            if channel is None:
+                continue
+            try:
+                channel.send(complete)
+                acknowledgement = channel.receive(
+                    _response_timeout(config, deadline=release_deadline)
+                )
+                if acknowledgement.get("type") != "checkpoint_ack":
+                    raise CheckpointProtocolError(
+                        f"Participant {participant!r} did not acknowledge checkpoint"
+                    )
+                channel.send({"type": "checkpoint_release"})
+                release_acknowledgement = channel.receive(
+                    _response_timeout(config, deadline=release_deadline)
+                )
+                if release_acknowledgement.get("type") != "checkpoint_release_ack":
+                    raise CheckpointProtocolError(
+                        f"Participant {participant!r} did not acknowledge release"
+                    )
+                awaiting_release.remove(participant)
+                channel.close()
+                channels.pop(participant, None)
+            except (OSError, TimeoutError, CheckpointProtocolError) as exc:
+                logger.warning(
+                    "Checkpoint %s lost %s before release acknowledgement; "
+                    "waiting for reconnect: %s",
+                    config.checkpoint_id,
+                    participant,
+                    exc,
+                )
+                channel.close()
+                channels.pop(participant, None)
+
+        if not awaiting_release:
+            break
+        waiting = tuple(
+            participant
+            for participant in config.expected_participants
+            if participant in awaiting_release
+        )
+        now = time.monotonic()
+        if config.prompt_to_continue and now >= next_release_status:
+            logger.warning(
+                "Checkpoint %s waiting for release acknowledgement from %s; "
+                "press C to continue anyway",
+                config.checkpoint_id,
+                _names(waiting),
+            )
+            next_release_status = now + max(
+                config.retry_interval_seconds, 300.0
+            )
+        if (
+            config.prompt_to_continue
+            and release_continue_prompt is not None
+            and release_continue_prompt(config.checkpoint_id, waiting)
+        ):
+            _record_release_override(config, waiting, progress, logger)
+            return _SynchronizationResult(
+                results,
+                operator_continued=operator_continued,
+                pending_participants=pending_participants,
+                unacknowledged_releases=waiting,
+            )
+        remaining = release_deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"Checkpoint {config.checkpoint_id!r} timed out waiting for release "
+                "acknowledgement from: " + ", ".join(sorted(awaiting_release))
+            )
+        server.settimeout(min(remaining, config.retry_interval_seconds))
+        try:
+            conn, _ = server.accept()
+        except socket.timeout:
+            continue
+        channel = JsonChannel(conn)
+        try:
+            payload = channel.receive(
+                min(max(release_deadline - time.monotonic(), 0.001), 10.0)
+            )
+            if payload.get("type") != "checkpoint_report":
+                raise CheckpointProtocolError("Expected checkpoint_report")
+            candidate = CheckpointReport.from_mapping(payload.get("report") or {})
+            if (
+                candidate.session_uuid == config.session_uuid
+                and candidate.checkpoint_id != config.checkpoint_id
+            ):
+                channel.send(
+                    {
+                        "type": "checkpoint_unavailable",
+                        "checkpoint_id": config.checkpoint_id,
+                    }
+                )
+                channel.close()
+                continue
+            _validate_report(
+                config, candidate, expected_participant=candidate.participant_id
+            )
+            if candidate.participant_id not in awaiting_release:
+                raise CheckpointProtocolError(
+                    "Participant is not awaiting checkpoint release"
+                )
+            accepted = results[candidate.participant_id]
+            if (
+                candidate.status != accepted.status
+                or candidate.module_path != accepted.module_path
+            ):
+                raise CheckpointProtocolError(
+                    "Reconnected report conflicts with the accepted report"
+                )
+            channels[candidate.participant_id] = channel
+            channel.send({"type": "report_accepted"})
+            logger.info(
+                "Checkpoint %s reaccepted %s report from %s for release",
+                config.checkpoint_id,
+                candidate.status,
+                candidate.participant_id,
+            )
+        except Exception as exc:
+            try:
+                channel.send({"type": "error", "reason": str(exc)})
+            finally:
+                channel.close()
+    return _SynchronizationResult(
+        results,
+        operator_continued=operator_continued,
+        pending_participants=pending_participants,
+    )
 
 
 def _tcp_slave(
@@ -780,12 +1129,28 @@ def _tcp_slave(
     deadline = time.monotonic() + config.timeout_seconds
     last_error: Exception | None = None
     progress = _WaitProgress(config, logger, continue_prompt, next_step)
-    observed_reports: dict[str, CheckpointReport] = {
+    observed_reports: dict[str, CheckpointReport | str] = {
         config.participant_id: report
     }
     next_connection_log = time.monotonic()
+    logger.info(
+        "Submitting checkpoint %s %s report to TCP master %s:%s",
+        config.checkpoint_id,
+        report.status,
+        config.master_host,
+        config.port,
+    )
     while time.monotonic() < deadline:
+        continued, pending = progress.update(observed_reports)
+        if continued:
+            _record_operator_continue(config, pending, progress, logger)
+            return _SynchronizationResult(
+                {config.participant_id: report},
+                operator_continued=True,
+                pending_participants=pending,
+            )
         channel: JsonChannel | None = None
+        delivery_phase = "connecting"
         try:
             remaining = deadline - time.monotonic()
             sock = socket.create_connection(
@@ -796,7 +1161,10 @@ def _tcp_slave(
             )
             channel = JsonChannel(sock)
             channel.send({"type": "checkpoint_report", "report": report.to_dict()})
-            accepted = channel.receive(max(deadline - time.monotonic(), 0.001))
+            delivery_phase = "awaiting report acknowledgement"
+            accepted = channel.receive(
+                _response_timeout(config, deadline=deadline)
+            )
             if accepted.get("type") == "checkpoint_unavailable":
                 raise ConnectionError(
                     "master is currently serving checkpoint "
@@ -807,6 +1175,12 @@ def _tcp_slave(
                 raise CheckpointProtocolError(str(accepted.get("reason") or "rejected"))
             if accepted.get("type") != "report_accepted":
                 raise CheckpointProtocolError("Master did not accept checkpoint report")
+            logger.info(
+                "Checkpoint %s %s report accepted by TCP master",
+                config.checkpoint_id,
+                report.status,
+            )
+            delivery_phase = "waiting for checkpoint completion"
             while True:
                 continued, pending = progress.update(observed_reports)
                 if continued:
@@ -826,22 +1200,53 @@ def _tcp_slave(
                         raise TimeoutError("Checkpoint wait timed out")
                     continue
                 if complete.get("type") == "checkpoint_progress":
+                    raw_statuses = complete.get("reports", {})
+                    if not isinstance(raw_statuses, Mapping):
+                        raise CheckpointProtocolError(
+                            "Checkpoint progress reports must be an object"
+                        )
                     observed_reports = {
-                        participant: report
-                        for participant in complete.get("checked_in", [])
+                        str(participant): str(status)
+                        for participant, status in raw_statuses.items()
                     }
                     progress.update(observed_reports)
                     continue
                 break
             if complete.get("type") != "checkpoint_complete":
                 raise CheckpointProtocolError("Master did not complete checkpoint")
-            reports = _reports_from_payload(config, complete.get("reports"))
+            operator_continued = bool(complete.get("operator_continued", False))
+            reports = _reports_from_payload(
+                config,
+                complete.get("reports"),
+                allow_partial=operator_continued,
+            )
+            raw_pending = complete.get("pending_participants", [])
+            if not isinstance(raw_pending, list):
+                raise CheckpointProtocolError(
+                    "Checkpoint pending_participants must be a list"
+                )
+            pending_participants = tuple(str(item) for item in raw_pending)
+            expected_pending = tuple(
+                participant
+                for participant in config.expected_participants
+                if participant not in reports
+            )
+            if pending_participants != expected_pending:
+                raise CheckpointProtocolError(
+                    "Checkpoint pending participant set does not match reports"
+                )
             channel.send({"type": "checkpoint_ack"})
+            delivery_phase = "waiting for checkpoint release"
             release = channel.receive(max(deadline - time.monotonic(), 0.001))
             if release.get("type") != "checkpoint_release":
                 raise CheckpointProtocolError("Master did not release checkpoint")
+            channel.send({"type": "checkpoint_release_ack"})
             progress.finish_line()
-            return _SynchronizationResult(reports)
+            return _SynchronizationResult(
+                reports,
+                operator_continued=operator_continued,
+                pending_participants=pending_participants,
+            )
         except CheckpointProtocolError:
             raise
         except (OSError, ConnectionError, TimeoutError) as exc:
@@ -849,15 +1254,19 @@ def _tcp_slave(
             now = time.monotonic()
             if now >= next_connection_log:
                 logger.info(
-                    "Checkpoint %s TCP master %s:%s is not available yet; retrying",
+                    "Checkpoint %s report delivery pending while %s at %s:%s; retrying",
                     config.checkpoint_id,
+                    delivery_phase,
                     config.master_host,
                     config.port,
                 )
-                next_connection_log = now + max(
-                    config.retry_interval_seconds, 300.0
-                )
-            logger.debug("Checkpoint TCP connection attempt failed: %s", exc)
+                next_connection_log = now + max(config.retry_interval_seconds, 30.0)
+            logger.debug(
+                "Checkpoint TCP failure while %s: %s: %s",
+                delivery_phase,
+                type(exc).__name__,
+                exc,
+            )
         finally:
             if channel is not None:
                 channel.close()
@@ -897,15 +1306,19 @@ def _wait_for_tcp_retry(
         if interactive:
             seconds = max(1, math.ceil(remaining))
             message = (
-                f"Checkpoint {checkpoint_id!r}: TCP master "
-                f"{master_host}:{port} is not available; retrying in {seconds}s"
+                f"Checkpoint {checkpoint_id!r} | master unavailable | "
+                f"retrying in {seconds}s"
             )
-            padding = " " * max(len(last_message) - len(message), 0)
-            print("\r" + message + padding, end="", flush=True)
-            last_message = message
+            last_message = _render_status_line(message, last_message)
         time.sleep(min(1.0, remaining))
     if interactive and last_message:
         print("\r" + (" " * len(last_message)) + "\r", end="", flush=True)
+
+
+def _response_timeout(config: CheckpointConfig, *, deadline: float) -> float:
+    remaining = max(deadline - time.monotonic(), 0.001)
+    retry_window = max(min(config.retry_interval_seconds, 10.0), 0.1)
+    return min(remaining, retry_window)
 
 
 def _send_progress(
@@ -925,6 +1338,11 @@ def _send_progress(
                 for participant in config.expected_participants
                 if participant in reports
             ],
+            "reports": {
+                participant: reports[participant].status
+                for participant in config.expected_participants
+                if participant in reports
+            },
             "pending": [
                 participant
                 for participant in config.expected_participants
@@ -956,14 +1374,24 @@ def _send_to_channels(
 
 
 def _reports_from_payload(
-    config: CheckpointConfig, raw_reports: Any
+    config: CheckpointConfig,
+    raw_reports: Any,
+    *,
+    allow_partial: bool = False,
 ) -> dict[str, CheckpointReport]:
     if not isinstance(raw_reports, Mapping):
         raise CheckpointProtocolError("Checkpoint result reports must be an object")
-    if set(raw_reports) != set(config.expected_participants):
+    report_participants = set(raw_reports)
+    expected_participants = set(config.expected_participants)
+    if (
+        not report_participants.issubset(expected_participants)
+        or (not allow_partial and report_participants != expected_participants)
+    ):
         raise CheckpointProtocolError("Checkpoint result participant set does not match")
     reports: dict[str, CheckpointReport] = {}
     for participant in config.expected_participants:
+        if participant not in raw_reports:
+            continue
         raw = raw_reports[participant]
         if not isinstance(raw, Mapping):
             raise CheckpointProtocolError(

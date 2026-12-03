@@ -10,6 +10,11 @@ import pytest
 from openscope_experimental_launcher.post_acquisition import slap2_uploader
 
 
+@pytest.fixture(autouse=True)
+def _confirm_transfer_service_upload(monkeypatch):
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+
+
 def _write_json(path: Path, value) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value), encoding="utf-8")
@@ -114,6 +119,10 @@ def test_uploader_does_not_interpret_launcher_or_archiver_status(tmp_path, monke
 def test_explicit_session_is_prepared_and_default_upload_is_dispatched(tmp_path, monkeypatch):
     archive_root, slap2_dir = _ready_session(tmp_path)
     calls = _install_fake_onprem(monkeypatch)
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda _prompt: pytest.fail("upload confirmation should be opt-in"),
+    )
 
     result = slap2_uploader.run_post_acquisition(
         {
@@ -140,6 +149,58 @@ def test_explicit_session_is_prepared_and_default_upload_is_dispatched(tmp_path,
     )
     assert "Transfer-service dispatch accepted" in log_text
     assert "job-1" in log_text
+
+
+def test_declined_upload_keeps_generated_metadata_without_dispatching(
+    tmp_path, monkeypatch
+):
+    archive_root, _ = _ready_session(tmp_path)
+    calls = _install_fake_onprem(monkeypatch)
+
+    def decline_after_metadata_generation(_prompt):
+        assert (archive_root / "acquisition.json").is_file()
+        assert calls["validate"] == archive_root
+        assert "upload" not in calls
+        return "n"
+
+    monkeypatch.setattr("builtins.input", decline_after_metadata_generation)
+
+    result = slap2_uploader.run_post_acquisition(
+        {
+            "automatic_upload": True,
+            "upload_session_dir": str(archive_root),
+            "confirm_before_upload": True,
+        }
+    )
+
+    assert result == 0
+    assert "upload" not in calls
+    log_text = (archive_root / "launcher_metadata" / "upload.log").read_text(
+        encoding="utf-8"
+    )
+    assert "Metadata generation and local validation completed" in log_text
+    assert "Transfer-service dispatch declined by operator" in log_text
+
+
+def test_unavailable_confirmation_does_not_dispatch(tmp_path, monkeypatch, caplog):
+    archive_root, _ = _ready_session(tmp_path)
+    calls = _install_fake_onprem(monkeypatch)
+    monkeypatch.setattr(
+        "builtins.input", lambda _prompt: (_ for _ in ()).throw(EOFError())
+    )
+
+    result = slap2_uploader.run_post_acquisition(
+        {
+            "automatic_upload": True,
+            "upload_session_dir": str(archive_root),
+            "confirm_before_upload": True,
+        }
+    )
+
+    assert result == 0
+    assert "upload" not in calls
+    assert (archive_root / "acquisition.json").is_file()
+    assert "Upload confirmation is unavailable" in caplog.text
 
 
 def test_inline_upload_transfer_settings_are_forwarded_without_schema_duplication(
@@ -338,6 +399,34 @@ def test_metadata_or_transfer_failure_is_logged(tmp_path, monkeypatch):
     assert "submission rejected" in log_text
     assert "HTTP status: 400" in log_text
     assert "invalid payload" in log_text
+
+
+def test_accepted_upload_succeeds_when_acceptance_log_write_fails(
+    tmp_path, monkeypatch, caplog
+):
+    archive_root, _ = _ready_session(tmp_path)
+    calls = _install_fake_onprem(monkeypatch)
+    original_write_event = slap2_uploader._write_event
+
+    def fail_acceptance_log(handle, message):
+        if message.startswith("Transfer-service dispatch accepted"):
+            raise OSError("log disk unavailable")
+        original_write_event(handle, message)
+
+    monkeypatch.setattr(slap2_uploader, "_write_event", fail_acceptance_log)
+
+    result = slap2_uploader.run_post_acquisition(
+        {"automatic_upload": True, "upload_session_dir": str(archive_root)}
+    )
+
+    assert result == 0
+    assert "upload" in calls
+    fallback = json.loads(
+        (archive_root / "upload_acceptance.json").read_text(encoding="utf-8")
+    )
+    assert fallback["status"] == "accepted"
+    assert fallback["result"]["response"]["job_id"] == "job-1"
+    assert "upload.log could not be updated" in caplog.text
 
 
 def test_upload_log_directory_failure_returns_upload_error(

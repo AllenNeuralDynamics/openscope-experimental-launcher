@@ -538,7 +538,9 @@ class BaseLauncher:
                 if isinstance(raw_entry, str):
                     module_type = "launcher_module"
                     module_path = raw_entry
+                    module_parameters = {}
                 elif isinstance(raw_entry, dict):
+                    module_parameters = raw_entry.get("module_parameters", {}) or {}
                     if raw_entry.get("type") == "repo_module":
                         module_type = "script_module"
                         module_path = raw_entry.get("repo_relative_path")
@@ -577,6 +579,17 @@ class BaseLauncher:
                             f"{location}: launcher module {module_path!r} "
                             "is not installed"
                         )
+                    if module_path == "session_archiver":
+                        archive_id = (
+                            module_parameters.get("archive_id")
+                            if isinstance(module_parameters, dict)
+                            else None
+                        )
+                        if not isinstance(archive_id, str) or not archive_id.strip():
+                            errors.append(
+                                f"{location}: session_archiver module_parameters "
+                                "requires a nonempty archive_id"
+                            )
                 elif not repository_path:
                     errors.append(
                         f"{location}: script module {module_path!r} requires "
@@ -1493,7 +1506,7 @@ class BaseLauncher:
                 except Exception:
                     pass
 
-            return True
+            return post_ok
 
         except Exception as e:
             if hasattr(self, 'output_session_folder') and self.output_session_folder:

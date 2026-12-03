@@ -119,6 +119,28 @@ def _copy_root_instrument_if_needed(session_root: Path) -> None:
         shutil.copy2(source, destination)
 
 
+def _confirm_transfer_service_upload(
+    session_root: Path,
+    *,
+    confirm_before_upload: bool,
+    assume_yes: bool,
+) -> bool:
+    if not confirm_before_upload or assume_yes:
+        return True
+    try:
+        answer = input(
+            f"Metadata JSONs are ready for {session_root}. "
+            "Upload with aind-transfer-service? [y/N] "
+        )
+    except (EOFError, OSError):
+        LOG.warning(
+            "Upload confirmation is unavailable; transfer-service dispatch "
+            "will not proceed"
+        )
+        return False
+    return answer.strip().casefold() in {"y", "yes"}
+
+
 def run_post_acquisition(
     params: Mapping[str, Any],
     overrides: Mapping[str, Any] | None = None,
@@ -168,6 +190,8 @@ def run_post_acquisition(
         return 2
 
     upload_log = session_root / "launcher_metadata" / "upload.log"
+    dispatch_accepted = False
+    dispatch_result: Any = None
 
     try:
         upload_log.parent.mkdir(parents=True, exist_ok=True)
@@ -208,6 +232,21 @@ def run_post_acquisition(
                 validate_raw_file_structure(session_root)
                 _write_event(handle, "Metadata generation and local validation completed")
 
+            if not _confirm_transfer_service_upload(
+                session_root,
+                confirm_before_upload=bool(
+                    merged.get("confirm_before_upload", False)
+                ),
+                assume_yes=bool(merged.get("assume_yes", False)),
+            ):
+                _write_event(handle, "Transfer-service dispatch declined by operator")
+                LOG.info(
+                    "Transfer-service upload declined; generated metadata remains at %s",
+                    session_root,
+                )
+                return 0
+
+            with redirect_stdout(handle), redirect_stderr(handle):
                 _write_event(handle, "Transfer-service dispatch started")
                 upload_kwargs = dict(upload_script_args)
                 if upload_transfer_settings is not None:
@@ -220,6 +259,8 @@ def run_post_acquisition(
                     session_datetime,
                     **upload_kwargs,
                 )
+                dispatch_accepted = True
+                dispatch_result = result
                 _write_event(
                     handle,
                     "Transfer-service dispatch accepted: "
@@ -228,6 +269,34 @@ def run_post_acquisition(
                 _write_event(handle, "Automatic SLAP2 upload completed successfully")
         return 0
     except Exception as exc:  # noqa: BLE001 - preserve full post-acquisition record
+        if dispatch_accepted:
+            fallback_path = session_root / "upload_acceptance.json"
+            try:
+                fallback_path.write_text(
+                    json.dumps(
+                        {
+                            "status": "accepted",
+                            "recorded_at": datetime.now(timezone.utc).isoformat(),
+                            "result": dispatch_result,
+                            "upload_log_error": str(exc),
+                        },
+                        indent=2,
+                        sort_keys=True,
+                        default=str,
+                    ),
+                    encoding="utf-8",
+                )
+            except OSError:
+                LOG.exception(
+                    "Transfer was accepted, but neither upload.log nor the "
+                    "fallback acceptance record could be updated"
+                )
+            LOG.warning(
+                "Transfer-service dispatch was accepted, but upload.log could "
+                "not be updated: %s",
+                exc,
+            )
+            return 0
         try:
             with upload_log.open("a", encoding="utf-8", buffering=1) as handle:
                 _write_event(handle, f"Automatic SLAP2 upload failed: {exc}")

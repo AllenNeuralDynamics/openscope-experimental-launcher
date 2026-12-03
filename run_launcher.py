@@ -44,7 +44,8 @@ def main():
     run_func = getattr(launcher_module, func_name)
 
     # Call the launcher
-    run_func(args.param_file, log_level=log_level)
+    success = run_func(args.param_file, log_level=log_level)
+    return 0 if success else 1
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

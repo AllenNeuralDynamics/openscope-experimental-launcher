@@ -179,6 +179,36 @@ class TestBaseLauncher:
             
             assert result is True
 
+    def test_run_fails_when_post_acquisition_fails(self, temp_dir, param_file):
+        """Post-acquisition failure should fail the overall workflow result."""
+        with patch(
+            'openscope_experimental_launcher.utils.rig_config.get_rig_config',
+            return_value={'rig_id': 'test_rig', 'output_root_folder': temp_dir},
+        ):
+            experiment = BaseLauncher(param_file=param_file)
+
+        mock_process = Mock()
+        mock_process.poll.return_value = None
+        mock_process.returncode = 0
+
+        def mock_start_experiment():
+            experiment.process = mock_process
+            return True
+
+        with patch(
+            'openscope_experimental_launcher.utils.git_manager.setup_repository',
+            return_value=True,
+        ), patch.object(
+            experiment, 'start_experiment', side_effect=mock_start_experiment
+        ), patch.object(
+            experiment, 'determine_output_session_folder', return_value=temp_dir
+        ), patch.object(
+            experiment, 'save_launcher_metadata'
+        ), patch.object(
+            BaseLauncher, 'run_post_acquisition', return_value=False
+        ):
+            assert experiment.run() is False
+
     def test_run_repository_setup_failure(self, param_file):
         """Test experiment run with repository setup failure."""
         with patch('openscope_experimental_launcher.utils.git_manager.setup_repository', return_value=False), \

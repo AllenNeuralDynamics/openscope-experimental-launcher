@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import io
 import logging
+import os
 from pathlib import Path
 import socket
 import threading
@@ -72,6 +73,31 @@ def test_config_precedence_and_defaults():
     assert config.on_partner_failure == "fail"
     assert config.expected_participants == ("master", "slave")
     assert config.uses_tcp is False
+
+
+def test_tcp_continuation_prompt_defaults_to_every_operator():
+    port = _reserve_port()
+    master = checkpoint_sync.CheckpointConfig.resolve(
+        _settings("master", coordination="tcp"),
+        defaults=None,
+        launcher_params=_params(
+            session_sync_role="master",
+            session_sync_bind_host="127.0.0.1",
+            session_sync_port=port,
+        ),
+    )
+    slave = checkpoint_sync.CheckpointConfig.resolve(
+        _settings("slave", coordination="tcp", prompt_to_continue=True),
+        defaults=None,
+        launcher_params=_params(
+            session_sync_role="slave",
+            session_sync_master_host="127.0.0.1",
+            session_sync_port=port,
+        ),
+    )
+
+    assert master.prompt_to_continue is True
+    assert slave.prompt_to_continue is True
 
 
 @pytest.mark.parametrize(
@@ -351,15 +377,45 @@ def test_prompt_to_continue_is_local_and_audited(tmp_path):
     assert payload["next_step"] == "submit_upload"
 
 
-def test_continue_confirmation_names_next_step():
+def test_continue_confirmation_names_missing_participant_and_next_step():
     message = checkpoint_sync._continue_confirmation_message(
         "data_post_processing",
         ("behavior-videos",),
         "slap2_uploader",
+        "master",
     )
 
-    assert "behavior-videos" in message
-    assert "proceed to 'slap2_uploader'" in message
+    assert "Abandon pending launchers (behavior-videos)" in message
+    assert "continue to 'slap2_uploader'" in message
+    assert "Normal synchronization will be attempted again" in message
+    assert message.endswith("[y/N] ")
+
+
+def test_slave_confirmation_explains_checkpoint_scoped_local_status():
+    message = checkpoint_sync._continue_confirmation_message(
+        "archives-complete",
+        ("behavior", "behavior-videos"),
+        "next-local-step",
+        "slave",
+    )
+
+    assert "proceed past this checkpoint" in message
+    assert "only this launcher's local success status" in message
+    assert "other launchers' statuses are unknown" in message
+    assert "Normal synchronization will be attempted again" in message
+    assert message.endswith("[y/N] ")
+
+
+def test_release_confirmation_names_risk_and_next_step():
+    message = checkpoint_sync._release_continue_confirmation_message(
+        "archives-complete",
+        ("behavior-videos",),
+        "slap2_uploader",
+    )
+
+    assert "release acknowledgement from behavior-videos" in message
+    assert "continue to 'slap2_uploader'" in message
+    assert "may remain blocked or time out" in message
     assert message.endswith("[y/N] ")
 
 
@@ -438,6 +494,173 @@ def test_tcp_slave_can_start_before_master_and_both_receive_results():
     assert results["slave"].reports["slave"].status == "failure"
 
 
+def test_tcp_master_override_releases_connected_slave_with_incomplete_outcome(
+    tmp_path,
+):
+    port = _reserve_port()
+    results = {}
+    expected = ["master", "slave", "missing"]
+    defaults = {"timeout_seconds": 3, "retry_interval_seconds": 0.02}
+    master_params = _params(
+        session_sync_role="master",
+        session_sync_bind_host="127.0.0.1",
+        session_sync_port=port,
+        output_session_folder=str(tmp_path / "master-session"),
+    )
+    slave_params = _params(
+        session_sync_role="slave",
+        session_sync_master_host="127.0.0.1",
+        session_sync_port=port,
+    )
+
+    master_thread = _thread_call(
+        results,
+        "master",
+        lambda: checkpoint_sync.synchronize_checkpoint(
+            _settings(
+                "master",
+                coordination="tcp",
+                expected_participants=expected,
+            ),
+            defaults=defaults,
+            launcher_params=master_params,
+            module_path="archive",
+            module_success=True,
+            logger=LOGGER,
+            next_step="upload",
+            continue_prompt=lambda _checkpoint, pending: pending == ("missing",),
+        ),
+    )
+    slave_thread = _thread_call(
+        results,
+        "slave",
+        lambda: checkpoint_sync.synchronize_checkpoint(
+            _settings(
+                "slave",
+                coordination="tcp",
+                expected_participants=expected,
+            ),
+            defaults=defaults,
+            launcher_params=slave_params,
+            module_path="archive",
+            module_success=True,
+            logger=LOGGER,
+        ),
+    )
+    master_thread.join(5)
+    slave_thread.join(5)
+
+    for participant in ("master", "slave"):
+        outcome = results[participant]
+        assert not isinstance(outcome, Exception), outcome
+        assert outcome.operator_continued is True
+        assert outcome.pending_participants == ("missing",)
+        assert set(outcome.reports) == {"master", "slave"}
+        assert outcome.effective_success is True
+
+    audit = (
+        tmp_path
+        / "master-session"
+        / "launcher_metadata"
+        / "synchronization_overrides.jsonl"
+    )
+    payload = json.loads(audit.read_text(encoding="utf-8"))
+    assert payload["pending_participants"] == ["missing"]
+    assert payload["next_step"] == "upload"
+
+
+def test_tcp_master_can_override_missing_release_acknowledgement(tmp_path):
+    port = _reserve_port()
+    results = {}
+    release_received = threading.Event()
+    defaults = {"timeout_seconds": 3, "retry_interval_seconds": 0.02}
+    master_params = _params(
+        session_sync_role="master",
+        session_sync_bind_host="127.0.0.1",
+        session_sync_port=port,
+        output_session_folder=str(tmp_path / "master-session"),
+    )
+    slave_config = checkpoint_sync.CheckpointConfig.resolve(
+        _settings("slave", coordination="tcp"),
+        defaults=defaults,
+        launcher_params=_params(
+            session_sync_role="slave",
+            session_sync_master_host="127.0.0.1",
+            session_sync_port=port,
+        ),
+    )
+    slave_report = checkpoint_sync.CheckpointReport.create(
+        slave_config,
+        module_path="archive",
+        module_success=True,
+    )
+
+    def slave_without_release_acknowledgement():
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                sock = socket.create_connection(("127.0.0.1", port), timeout=0.1)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+        channel = JsonChannel(sock)
+        try:
+            channel.send(
+                {"type": "checkpoint_report", "report": slave_report.to_dict()}
+            )
+            assert channel.receive(1)["type"] == "report_accepted"
+            complete = channel.receive(1)
+            assert complete["type"] == "checkpoint_complete"
+            channel.send({"type": "checkpoint_ack"})
+            assert channel.receive(1)["type"] == "checkpoint_release"
+            release_received.set()
+        finally:
+            channel.close()
+
+    master_thread = _thread_call(
+        results,
+        "master",
+        lambda: checkpoint_sync.synchronize_checkpoint(
+            _settings("master", coordination="tcp"),
+            defaults=defaults,
+            launcher_params=master_params,
+            module_path="archive",
+            module_success=True,
+            logger=LOGGER,
+            next_step="upload",
+            continue_prompt=lambda _checkpoint, _participants: (
+                release_received.is_set()
+            ),
+        ),
+    )
+    slave_thread = _thread_call(
+        results, "slave", slave_without_release_acknowledgement
+    )
+    master_thread.join(5)
+    slave_thread.join(5)
+
+    outcome = results["master"]
+    assert not isinstance(outcome, Exception), outcome
+    assert outcome.checkpoint_success is True
+    assert outcome.operator_continued is False
+    assert outcome.pending_participants == ()
+    assert outcome.unacknowledged_releases == ("slave",)
+    assert set(outcome.reports) == {"master", "slave"}
+
+    audit = (
+        tmp_path
+        / "master-session"
+        / "launcher_metadata"
+        / "synchronization_overrides.jsonl"
+    )
+    payload = json.loads(audit.read_text(encoding="utf-8"))
+    assert payload["override_type"] == "release_acknowledgement"
+    assert payload["unacknowledged_releases"] == ["slave"]
+    assert payload["next_step"] == "upload"
+
+
 def test_tcp_retry_wait_displays_countdown_without_timeout_wording(monkeypatch):
     class InteractiveOutput(io.StringIO):
         def isatty(self):
@@ -469,6 +692,116 @@ def test_tcp_retry_wait_displays_countdown_without_timeout_wording(monkeypatch):
     assert "retrying in 2s" in display
     assert "retrying in 1s" in display
     assert "timed out" not in display
+
+
+def test_interactive_checkpoint_progress_refreshes_one_line(monkeypatch):
+    class InteractiveOutput(io.StringIO):
+        def isatty(self):
+            return True
+
+    output = InteractiveOutput()
+    monkeypatch.setattr(checkpoint_sync.sys, "stdout", output)
+    monkeypatch.setattr(
+        checkpoint_sync.shutil,
+        "get_terminal_size",
+        lambda fallback: os.terminal_size((100, 24)),
+    )
+    config = checkpoint_sync.CheckpointConfig.resolve(
+        _settings("master", coordination="shared"),
+        defaults={"timeout_seconds": 2, "retry_interval_seconds": 0.1},
+        launcher_params=_params(),
+    )
+    progress = checkpoint_sync._WaitProgress(config, LOGGER, None, None)
+
+    progress.update({"master": "failure"})
+    progress.update({"master": "failure", "slave": "success"})
+
+    display = output.getvalue()
+    assert display.count("\r") == 2
+    assert "\n" not in display
+    assert "failed: master" in display
+    progress.finish_line()
+    assert output.getvalue().count("\n") == 1
+
+
+def test_tcp_slave_resends_failure_report_when_acknowledgement_is_missing():
+    port = _reserve_port()
+    results = {}
+    connections = []
+    defaults = {"timeout_seconds": 2, "retry_interval_seconds": 0.02}
+    slave_params = _params(
+        session_sync_role="slave",
+        session_sync_master_host="127.0.0.1",
+        session_sync_port=port,
+    )
+    master_config = checkpoint_sync.CheckpointConfig.resolve(
+        _settings("master", coordination="tcp"),
+        defaults=defaults,
+        launcher_params=_params(
+            session_sync_role="master",
+            session_sync_bind_host="127.0.0.1",
+            session_sync_port=port,
+        ),
+    )
+    master_report = checkpoint_sync.CheckpointReport.create(
+        master_config,
+        module_path="archive",
+        module_success=True,
+    )
+
+    def unreliable_master():
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", port))
+        server.listen(2)
+        try:
+            first = JsonChannel(server.accept()[0])
+            first_payload = first.receive(1)
+            connections.append(first_payload)
+            time.sleep(0.15)
+            first.close()
+
+            second = JsonChannel(server.accept()[0])
+            second_payload = second.receive(1)
+            connections.append(second_payload)
+            slave_report = second_payload["report"]
+            second.send({"type": "report_accepted"})
+            second.send(
+                {
+                    "type": "checkpoint_complete",
+                    "reports": {
+                        "master": master_report.to_dict(),
+                        "slave": slave_report,
+                    },
+                }
+            )
+            assert second.receive(1)["type"] == "checkpoint_ack"
+            second.send({"type": "checkpoint_release"})
+            second.close()
+        finally:
+            server.close()
+
+    server_thread = _thread_call(results, "server", unreliable_master)
+    slave_thread = _thread_call(
+        results,
+        "slave",
+        lambda: checkpoint_sync.synchronize_checkpoint(
+            _settings("slave", coordination="tcp"),
+            defaults=defaults,
+            launcher_params=slave_params,
+            module_path="archive",
+            module_success=False,
+            logger=LOGGER,
+        ),
+    )
+    server_thread.join(5)
+    slave_thread.join(5)
+
+    assert results["server"] is None
+    assert results["slave"].local_success is False
+    assert len(connections) == 2
+    assert connections[0]["report"] == connections[1]["report"]
+    assert connections[1]["report"]["status"] == "failure"
 
 
 def test_tcp_master_times_out_when_slave_never_reports():
@@ -581,6 +914,182 @@ def test_tcp_later_checkpoint_retries_while_master_serves_earlier_checkpoint():
     assert results["later_slave"].checkpoint_success is True
 
 
+def test_tcp_slave_override_is_scoped_and_next_checkpoint_synchronizes(tmp_path):
+    port = _reserve_port()
+    slave_params = _params(
+        session_sync_role="slave",
+        session_sync_master_host="127.0.0.1",
+        session_sync_port=port,
+        output_session_folder=str(tmp_path / "slave-session"),
+    )
+    first = checkpoint_sync.synchronize_checkpoint(
+        {
+            **_settings("slave", coordination="tcp"),
+            "checkpoint_id": "chk1",
+        },
+        defaults={"timeout_seconds": 2, "retry_interval_seconds": 0.02},
+        launcher_params=slave_params,
+        module_path="slave_first_module",
+        module_success=True,
+        logger=LOGGER,
+        next_step="slave_between_checkpoints",
+        continue_prompt=lambda _checkpoint, _pending: True,
+    )
+
+    assert first.operator_continued is True
+    assert first.checkpoint_success is True
+    assert first.pending_participants == ("master",)
+    audit_path = (
+        tmp_path
+        / "slave-session"
+        / "launcher_metadata"
+        / "synchronization_overrides.jsonl"
+    )
+    audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    assert audit["coordination_role"] == "slave"
+    assert audit["override_scope"] == "current_checkpoint"
+
+    results = {}
+    defaults = {"timeout_seconds": 3, "retry_interval_seconds": 0.02}
+    slave_thread = _thread_call(
+        results,
+        "slave",
+        lambda: checkpoint_sync.synchronize_checkpoint(
+            {
+                **_settings("slave", coordination="tcp"),
+                "checkpoint_id": "chk2",
+            },
+            defaults=defaults,
+            launcher_params=slave_params,
+            module_path="slave_second_module",
+            module_success=True,
+            logger=LOGGER,
+            continue_prompt=lambda _checkpoint, _pending: False,
+        ),
+    )
+    time.sleep(0.05)
+    master_thread = _thread_call(
+        results,
+        "master",
+        lambda: checkpoint_sync.synchronize_checkpoint(
+            {
+                **_settings("master", coordination="tcp"),
+                "checkpoint_id": "chk2",
+            },
+            defaults=defaults,
+            launcher_params=_params(
+                session_sync_role="master",
+                session_sync_bind_host="127.0.0.1",
+                session_sync_port=port,
+            ),
+            module_path="master_second_module",
+            module_success=True,
+            logger=LOGGER,
+            continue_prompt=lambda _checkpoint, _pending: False,
+        ),
+    )
+    master_thread.join(5)
+    slave_thread.join(5)
+
+    assert results["master"].checkpoint_success is True
+    assert results["slave"].checkpoint_success is True
+    assert results["master"].operator_continued is False
+    assert results["slave"].operator_continued is False
+
+
+def test_later_checkpoint_is_retryable_during_prior_release_phase():
+    port = _reserve_port()
+    expected = ["master", "early-slave", "later-slave"]
+    defaults = {"timeout_seconds": 2, "retry_interval_seconds": 0.02}
+    master_config = checkpoint_sync.CheckpointConfig.resolve(
+        _settings(
+            "master",
+            coordination="tcp",
+            checkpoint_id="chk1",
+            expected_participants=expected,
+        ),
+        defaults=defaults,
+        launcher_params=_params(
+            session_sync_role="master",
+            session_sync_bind_host="127.0.0.1",
+            session_sync_port=port,
+        ),
+    )
+    master_report = checkpoint_sync.CheckpointReport.create(
+        master_config, module_path="master_first_module", module_success=True
+    )
+    early_config = checkpoint_sync.CheckpointConfig.resolve(
+        _settings(
+            "early-slave",
+            coordination="tcp",
+            checkpoint_id="chk1",
+            expected_participants=expected,
+        ),
+        defaults=defaults,
+        launcher_params=_params(
+            session_sync_role="slave",
+            session_sync_master_host="127.0.0.1",
+            session_sync_port=port,
+        ),
+    )
+    early_report = checkpoint_sync.CheckpointReport.create(
+        early_config, module_path="early_first_module", module_success=True
+    )
+    later_config = checkpoint_sync.CheckpointConfig.resolve(
+        _settings(
+            "later-slave",
+            coordination="tcp",
+            checkpoint_id="chk2",
+            expected_participants=expected,
+        ),
+        defaults=defaults,
+        launcher_params=_params(
+            session_sync_role="slave",
+            session_sync_master_host="127.0.0.1",
+            session_sync_port=port,
+        ),
+    )
+    later_report = checkpoint_sync.CheckpointReport.create(
+        later_config, module_path="later_second_module", module_success=True
+    )
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", port))
+    server.listen(2)
+    allow_override = threading.Event()
+    results = {}
+    progress = checkpoint_sync._WaitProgress(
+        master_config, LOGGER, None, "master_second_module"
+    )
+    release_thread = _thread_call(
+        results,
+        "release",
+        lambda: checkpoint_sync._complete_tcp_master(
+            master_config,
+            {"master": master_report, "early-slave": early_report},
+            {},
+            progress,
+            LOGGER,
+            server,
+            time.monotonic() + 2,
+            lambda _checkpoint, _pending: allow_override.is_set(),
+            operator_continued=True,
+            pending_participants=("later-slave",),
+        ),
+    )
+
+    channel = JsonChannel(socket.create_connection(("127.0.0.1", port), timeout=1))
+    channel.send({"type": "checkpoint_report", "report": later_report.to_dict()})
+    response = channel.receive(1)
+    channel.close()
+    allow_override.set()
+    release_thread.join(5)
+    server.close()
+
+    assert response == {"type": "checkpoint_unavailable", "checkpoint_id": "chk1"}
+    assert not isinstance(results["release"], Exception)
+
+
 def test_tcp_slave_can_reconnect_after_accepted_connection_drops():
     port = _reserve_port()
     results = {}
@@ -661,9 +1170,27 @@ def test_tcp_slave_can_reconnect_after_accepted_connection_drops():
             logger=LOGGER,
         ),
     )
-    for thread in (master_thread, late_thread):
+    time.sleep(0.1)
+    slave_thread = _thread_call(
+        results,
+        "slave",
+        lambda: checkpoint_sync.synchronize_checkpoint(
+            _settings(
+                "slave",
+                coordination="tcp",
+                expected_participants=["master", "slave", "late"],
+            ),
+            defaults=defaults,
+            launcher_params=slave_params,
+            module_path="archive",
+            module_success=True,
+            logger=LOGGER,
+        ),
+    )
+    for thread in (master_thread, late_thread, slave_thread):
         thread.join(5)
 
     assert results["master"].checkpoint_success is True
     assert results["late"].checkpoint_success is True
+    assert results["slave"].checkpoint_success is True
     assert results["master"].reports["slave"].status == "success"

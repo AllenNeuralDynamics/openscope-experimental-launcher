@@ -52,6 +52,27 @@ def test_validates_launcher_modules_in_both_pipeline_stages(tmp_path, monkeypatc
     launcher._validate_pipeline_modules()
 
 
+def test_requires_session_archiver_archive_id_before_acquisition(tmp_path, monkeypatch):
+    launcher = _launcher(
+        tmp_path,
+        monkeypatch,
+        post=[
+            {
+                "module_type": "launcher_module",
+                "module_path": "session_archiver",
+                "module_parameters": {
+                    "session_dir": "{output_session_folder}",
+                    "network_dir": "network",
+                    "backup_dir": "backup",
+                },
+            }
+        ],
+    )
+
+    with pytest.raises(RuntimeError, match="requires a nonempty archive_id"):
+        launcher._validate_pipeline_modules()
+
+
 def test_validates_repository_script_module_path(tmp_path, monkeypatch):
     launcher = _launcher(
         tmp_path,

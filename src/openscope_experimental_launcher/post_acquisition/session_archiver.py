@@ -7,6 +7,7 @@ manifest to allow safe retries after interruptions.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import logging
 import shutil
@@ -17,13 +18,67 @@ from fnmatch import fnmatch
 from hashlib import new as new_hash
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Optional, Union
+from uuid import uuid4
 
 from openscope_experimental_launcher.utils import param_utils
 
 LOG = logging.getLogger(__name__)
 
 _MANIFEST_VERSION = 2
-_FINAL_MANIFEST_NAME = "session_archiver_manifest.json"
+_RUN_MANIFEST_GLOB = "session_archiver_manifest_*.json"
+_INCOMPLETE_STATUSES = {"in_progress", "failed"}
+_DESTINATION_EMPTY = "empty"
+_DESTINATION_UNIDENTIFIED = "unidentified"
+_DESTINATION_DIFFERENT = "different_session"
+_DESTINATION_SAME = "same_session"
+
+
+def _classify_destination(
+    network_dir: Path,
+    *,
+    session_uuid: str | None,
+    archive_id: str | None,
+) -> str:
+    if not network_dir.exists() or not any(path.is_file() for path in network_dir.rglob("*")):
+        return _DESTINATION_EMPTY
+    if session_uuid is None or archive_id is None:
+        return _DESTINATION_UNIDENTIFIED
+    metadata_dir = network_dir / "launcher_metadata"
+    for manifest_path in sorted(metadata_dir.glob(_RUN_MANIFEST_GLOB), reverse=True):
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(manifest, dict):
+            continue
+        if (
+            str(manifest.get("session_uuid") or "") == str(session_uuid)
+            and str(manifest.get("archive_id") or "") == str(archive_id)
+        ):
+            return _DESTINATION_SAME
+        return _DESTINATION_DIFFERENT
+    return _DESTINATION_UNIDENTIFIED
+
+
+def _existing_destination_prompt(state: str) -> str:
+    if state == _DESTINATION_SAME:
+        description = (
+            "The destination has files already archived from this session.\n"
+            "Unchanged files will be verified and skipped. Missing or corrupt "
+            "files will be repaired, and changed files will replace existing "
+            "destination files. Existing data could be overwritten."
+        )
+    elif state == _DESTINATION_DIFFERENT:
+        description = (
+            "The destination appears to already have archived data from a different session.\n"
+            "Existing data could be overwritten if we proceed."
+        )
+    else:
+        description = (
+            "The destination already has archived files.\n"
+            "Existing data could be overwritten if we proceed."
+        )
+    return f"{description}\nAre you sure you want to proceed? y/N"
 
 
 class DeferredTransfer(RuntimeError):
@@ -74,30 +129,69 @@ class SessionArchiver:
         self.enable_backup_copy = bool(enable_backup_copy)
         self.session_uuid = session_uuid
         self.archive_id = archive_id
-        self.network_manifest_path = (
-            self.network_dir / "launcher_metadata" / _FINAL_MANIFEST_NAME
-        )
+        self.network_metadata_dir = self.network_dir / "launcher_metadata"
+        self.network_run_manifest_path: Path | None = None
+        self._network_manifest: Dict[str, Any] = {}
+        self._resuming_local_journal = False
+        completed_history, incomplete_runs = self._load_destination_run_manifests()
+        if completed_history:
+            history_path, history_manifest = completed_history
+            self._network_manifest = history_manifest
+            LOG.info(
+                "Using latest completed destination manifest: %s",
+                history_path,
+            )
+
+        local_manifest: Dict[str, Any] = {}
+        if self.manifest_path.exists():
+            try:
+                local_manifest = self._read_manifest(self.manifest_path)
+            except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
+                LOG.warning(
+                    "Ignoring unreadable local archival journal %s: %s",
+                    self.manifest_path,
+                    exc,
+                )
+                local_manifest = {}
 
         self._manifest: Dict[str, Any] = {}
-        if self.manifest_path.exists():
-            self._load_manifest()
-        else:
-            self._manifest = {
-                "manifest_version": _MANIFEST_VERSION,
-                "created_at": datetime.now(timezone.utc).isoformat(),
-                "session_uuid": self.session_uuid,
-                "archive_id": self.archive_id,
-                "session_dir": str(self.session_dir),
-                "network_dir": str(self.network_dir),
-                "backup_dir": str(self.backup_dir),
-                "files": {},
-            }
+        if local_manifest:
+            summary = local_manifest.get("archive_summary", {})
+            status = summary.get("status") if isinstance(summary, dict) else None
+            run_id = local_manifest.get("run_id")
+            matching_run = incomplete_runs.get(str(run_id)) if run_id else None
+            legacy_resume = not run_id and not self._network_manifest
+            if (
+                status in _INCOMPLETE_STATUSES
+                and self._manifest_identity_matches(local_manifest)
+                and (matching_run is not None or legacy_resume)
+            ):
+                self._manifest = local_manifest
+                self._resuming_local_journal = True
+                if matching_run is not None:
+                    self.network_run_manifest_path = matching_run[0]
+                LOG.info("Resuming incomplete local archival journal: %s", self.manifest_path)
+
+        if not self._manifest and self._network_manifest:
+            self._manifest = deepcopy(self._network_manifest)
+            LOG.info(
+                "Initialized working journal from timestamped destination history in: %s",
+                self.network_metadata_dir,
+            )
+        elif not self._manifest and local_manifest:
+            LOG.warning(
+                "Ignoring local journal without matching incomplete destination run: %s",
+                self.manifest_path,
+            )
+        if not self._manifest:
+            self._manifest = self._new_manifest()
         self._manifest["manifest_version"] = _MANIFEST_VERSION
         if self.session_uuid is not None:
             self._manifest["session_uuid"] = self.session_uuid
         if self.archive_id is not None:
             self._manifest["archive_id"] = self.archive_id
         self.successful = 0
+        self.verified = 0
         self.failed = 0
         self.deferred = 0
         self.network_complete = False
@@ -142,16 +236,30 @@ class SessionArchiver:
 
     def run(self) -> None:
         start_time = datetime.now(timezone.utc)
-        self._invalidate_network_manifest()
+        if not self._resuming_local_journal or self.network_run_manifest_path is None:
+            run_id = f"{start_time.strftime('%Y%m%dT%H%M%S%fZ')}_{uuid4().hex[:8]}"
+            self._manifest["run_id"] = run_id
+            self.network_run_manifest_path = (
+                self.network_metadata_dir
+                / f"session_archiver_manifest_{run_id}.json"
+            )
+        previous_summary = self._manifest.get("archive_summary", {})
+        started_at = (
+            previous_summary.get("started_at")
+            if self._resuming_local_journal and isinstance(previous_summary, dict)
+            else None
+        )
         self._set_archive_summary(
             status="in_progress",
-            started_at=start_time.isoformat(),
+            started_at=started_at or start_time.isoformat(),
             completed_at=None,
             network_selected_files=0,
             network_verified_files=0,
             network_failed_files=0,
             pending_backup_files=0,
         )
+        if self.enable_network_copy and not self.dry_run:
+            self._write_manifest_atomic(self.network_run_manifest_path)
         bytes_transferred = 0
         # Always iterate full session for backup; gate network copy per routing manifest when present.
         all_files = list(self._iter_session_files())
@@ -162,9 +270,31 @@ class SessionArchiver:
             network_expected = set(current_rel) if self.enable_network_copy else set()
         else:
             network_expected = set(self._routing_rel) if self.enable_network_copy else set()
+        if self.enable_network_copy:
+            network_expected.update(self._network_manifest_files())
+            if self._resuming_local_journal:
+                network_expected.update(self._manifest_network_files(self._manifest))
 
         missing_routed = sorted(network_expected - current_rel)
         for rel_key in missing_routed:
+            if self.skip_completed and self._verify_completed_destination(rel_key):
+                self.verified += 1
+                LOG.info("Verified archived file '%s' from destination manifest", rel_key)
+                continue
+            backup_path = self.backup_dir / Path(rel_key)
+            if backup_path.is_file():
+                try:
+                    bytes_transferred += self._repair_from_backup(rel_key, backup_path)
+                    self.successful += 1
+                    LOG.info("Repaired archived file '%s' from backup", rel_key)
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    LOG.error(
+                        "Failed to repair archived file '%s' from backup: %s",
+                        rel_key,
+                        exc,
+                        exc_info=True,
+                    )
             self.failed += 1
             expected_path = self.network_dir / Path(rel_key)
             self._mark_file(
@@ -173,9 +303,12 @@ class SessionArchiver:
                 network_copy=True,
                 backup_copy=False,
                 network_path=str(expected_path),
-                error="Network-selected source file is missing",
+                error="Archived file is invalid and no local source is available",
             )
-            LOG.error("Network-selected source file is missing: %s", rel_key)
+            LOG.error(
+                "Archived file is invalid and no local source is available: %s",
+                rel_key,
+            )
         total_files = len(all_files)
         LOG.warning("Session archiver started | files=%d | network=%s | backup=%s", total_files, self.enable_network_copy, self.enable_backup_copy)
         iterator = iter(all_files)
@@ -184,12 +317,17 @@ class SessionArchiver:
             rel_path = file_path.relative_to(self.session_dir)
             rel_key = rel_path.as_posix()
 
-            if self.skip_completed and self._manifest["files"].get(rel_key, {}).get("status") == "complete":
-                LOG.info("Skipping previously archived file '%s'", rel_key)
+            network_allowed = (self._routing_paths is None) or (rel_key in self._routing_rel)
+            if (
+                self.skip_completed
+                and network_allowed
+                and self._verify_completed_destination(rel_key, source=file_path)
+            ):
+                self.verified += 1
+                LOG.info("Verified previously archived file '%s'", rel_key)
                 continue
 
             try:
-                network_allowed = (self._routing_paths is None) or (rel_key in self._routing_rel)
                 transferred = self._process_single_file(file_path, rel_path, network_allowed=network_allowed)
                 bytes_transferred += transferred
                 self.successful += 1
@@ -234,8 +372,9 @@ class SessionArchiver:
         elapsed = (datetime.now(timezone.utc) - start_time).total_seconds()
         self._log_transfer_summary(bytes_transferred, elapsed)
         LOG.warning(
-            "Archiver finished: success=%d deferred=%d failed=%d | elapsed=%.1fs",
+            "Archiver finished: copied=%d verified=%d deferred=%d failed=%d | elapsed=%.1fs",
             self.successful,
+            self.verified,
             self.deferred,
             self.failed,
             elapsed,
@@ -419,6 +558,176 @@ class SessionArchiver:
                 hasher.update(data)
         return hasher.hexdigest()
 
+    def _verify_completed_destination(
+        self, rel_key: str, *, source: Path | None = None
+    ) -> bool:
+        destination = self.network_dir / Path(rel_key)
+        if not destination.is_file():
+            return False
+        destination_files = self._network_manifest.get("files", {})
+        local_files = self._manifest.get("files", {})
+        entry = (
+            destination_files.get(rel_key, {})
+            if isinstance(destination_files, dict)
+            else {}
+        )
+        if (
+            (not isinstance(entry, dict) or not entry.get("checksum"))
+            and self._resuming_local_journal
+        ):
+            entry = local_files.get(rel_key, {}) if isinstance(local_files, dict) else {}
+        if not isinstance(entry, dict) or not entry.get("checksum"):
+            return False
+        try:
+            checksum = self._compute_digest(destination)
+        except OSError:
+            return False
+        if checksum != entry["checksum"]:
+            return False
+        if source is not None:
+            try:
+                if self._compute_digest(source) != checksum:
+                    return False
+            except OSError:
+                return False
+        if entry.get("status") == "pending_backup":
+            if self.enable_backup_copy:
+                backup_path = self.backup_dir / Path(rel_key)
+                backup_source = source if source is not None else destination
+                try:
+                    self._copy_to_backup(backup_source, backup_path)
+                    if self._compute_digest(backup_path) != checksum:
+                        raise IOError(f"Checksum mismatch for backup '{backup_path}'")
+                    self._mark_file(
+                        rel_key,
+                        status="complete",
+                        network_copy=True,
+                        backup_copy=True,
+                        checksum=checksum,
+                        network_path=str(destination),
+                        backup_path=str(backup_path),
+                    )
+                    LOG.info("Completed deferred backup for '%s'", rel_key)
+                    return True
+                except OSError as exc:
+                    self.deferred += 1
+                    self._mark_file(
+                        rel_key,
+                        status="pending_backup",
+                        network_copy=True,
+                        backup_copy=False,
+                        checksum=checksum,
+                        network_path=str(destination),
+                        backup_error=str(exc),
+                    )
+                    LOG.warning("Deferred backup remains pending for '%s': %s", rel_key, exc)
+                    return True
+            self._mark_file(
+                rel_key,
+                status="pending_backup",
+                network_copy=True,
+                backup_copy=False,
+                checksum=checksum,
+                network_path=str(destination),
+                **(
+                    {"backup_error": entry["backup_error"]}
+                    if entry.get("backup_error")
+                    else {}
+                ),
+            )
+            return True
+        self._mark_file(
+            rel_key,
+            status="complete",
+            network_copy=True,
+            backup_copy=bool(entry.get("backup_copy", False)),
+            checksum=checksum,
+            network_path=str(destination),
+            **(
+                {"backup_path": entry["backup_path"]}
+                if entry.get("backup_path")
+                else {}
+            ),
+        )
+        return True
+
+    def _repair_from_backup(self, rel_key: str, backup_path: Path) -> int:
+        destination = self.network_dir / Path(rel_key)
+        self._copy_with_temp(backup_path, destination)
+        checksum = self._verify_checksum(backup_path, destination)
+        self._mark_file(
+            rel_key,
+            status="complete",
+            network_copy=True,
+            backup_copy=True,
+            checksum=checksum,
+            network_path=str(destination),
+            backup_path=str(backup_path),
+        )
+        return backup_path.stat().st_size
+
+    def _manifest_identity_matches(self, manifest: Mapping[str, Any]) -> bool:
+        for key, expected in (
+            ("session_uuid", self.session_uuid),
+            ("archive_id", self.archive_id),
+        ):
+            actual = manifest.get(key)
+            if expected is None or actual is None or str(actual) != str(expected):
+                return False
+        return True
+
+    def _load_destination_run_manifests(
+        self,
+    ) -> tuple[tuple[Path, Dict[str, Any]] | None, Dict[str, tuple[Path, Dict[str, Any]]]]:
+        completed: list[tuple[Path, Dict[str, Any]]] = []
+        incomplete: Dict[str, tuple[Path, Dict[str, Any]]] = {}
+        metadata_dir = self.network_metadata_dir
+        if not metadata_dir.exists():
+            return None, incomplete
+
+        for path in sorted(metadata_dir.glob(_RUN_MANIFEST_GLOB)):
+            try:
+                manifest = self._read_manifest(path)
+            except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
+                LOG.warning("Ignoring unreadable destination run manifest %s: %s", path, exc)
+                continue
+            if not self._manifest_identity_matches(manifest):
+                continue
+            summary = manifest.get("archive_summary", {})
+            status = summary.get("status") if isinstance(summary, dict) else None
+            if status == "network_complete":
+                completed.append((path, manifest))
+            elif status in _INCOMPLETE_STATUSES and manifest.get("run_id"):
+                incomplete[str(manifest["run_id"])] = (path, manifest)
+
+        return (completed[-1] if completed else None), incomplete
+
+    def _new_manifest(self) -> Dict[str, Any]:
+        return {
+            "manifest_version": _MANIFEST_VERSION,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "session_uuid": self.session_uuid,
+            "archive_id": self.archive_id,
+            "session_dir": str(self.session_dir),
+            "network_dir": str(self.network_dir),
+            "backup_dir": str(self.backup_dir),
+            "files": {},
+        }
+
+    def _network_manifest_files(self) -> set[str]:
+        return self._manifest_network_files(self._network_manifest)
+
+    @staticmethod
+    def _manifest_network_files(manifest: Mapping[str, Any]) -> set[str]:
+        files = manifest.get("files", {})
+        if not isinstance(files, dict):
+            return set()
+        return {
+            str(rel_key)
+            for rel_key, entry in files.items()
+            if isinstance(entry, dict) and entry.get("network_copy") is True
+        }
+
     def _copy_to_backup(self, src: Path, backup_path: Path) -> None:
         backup_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, backup_path)
@@ -438,12 +747,6 @@ class SessionArchiver:
         self._manifest["archive_summary"] = values
         self._manifest["updated_at"] = datetime.now(timezone.utc).isoformat()
         self._persist_manifest()
-
-    def _invalidate_network_manifest(self) -> None:
-        """Remove a stale readiness signal before a real network archive run."""
-        if not self.enable_network_copy or self.dry_run:
-            return
-        self.network_manifest_path.unlink(missing_ok=True)
 
     def _finalize_manifest(self, network_expected: set[str]) -> None:
         """Summarize this run and publish an atomic network-side success record."""
@@ -487,19 +790,38 @@ class SessionArchiver:
             network_failed_files=failed,
             pending_backup_files=pending_backup,
         )
+        self.failed = max(self.failed, failed)
 
+        if self.enable_network_copy and not self.dry_run:
+            if self.network_run_manifest_path is None:
+                raise RuntimeError("Destination run manifest path was not initialized")
+            try:
+                self._write_manifest_atomic(self.network_run_manifest_path)
+            except OSError as exc:
+                if status == "network_complete":
+                    raise RuntimeError(
+                        "All selected files were archived successfully, but the final "
+                        "manifest could not be published. Manually copy "
+                        f"{self.manifest_path} to {self.network_run_manifest_path}."
+                    ) from exc
+                raise
         if status == "network_complete":
-            self._write_manifest_atomic(self.network_manifest_path)
             self.network_complete = True
 
     def _load_manifest(self) -> None:
-        with self.manifest_path.open("r", encoding="utf-8") as handle:
-            data = json.load(handle)
-        if not isinstance(data, dict):
-            raise ValueError("Manifest format invalid: expected JSON object")
+        data = self._read_manifest(self.manifest_path)
         self._manifest.update(data)
         self._manifest.setdefault("files", {})
         LOG.info("Loaded existing manifest with %s entries", len(self._manifest["files"]))
+
+    @staticmethod
+    def _read_manifest(path: Path) -> Dict[str, Any]:
+        with path.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            raise ValueError("Manifest format invalid: expected JSON object")
+        data.setdefault("files", {})
+        return data
 
     def _persist_manifest(self) -> None:
         self._write_manifest_atomic(self.manifest_path)
@@ -518,20 +840,17 @@ class SessionArchiver:
             json.dump(self._manifest, tmp, indent=2)
             tmp.flush()
             temp_path = Path(tmp.name)
-        # Windows can transiently lock the target; retry a few times before giving up.
-        for attempt in range(3):
-            try:
-                temp_path.replace(destination)
-                return
-            except PermissionError:
-                if destination.exists():
-                    try:
-                        destination.unlink()
-                    except OSError:
-                        pass
-                time.sleep(0.2 * (attempt + 1))
-        # Final attempt without swallowing the error so callers see the failure.
-        temp_path.replace(destination)
+        try:
+            for attempt in range(5):
+                try:
+                    temp_path.replace(destination)
+                    return
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.2 * (2**attempt))
+        finally:
+            temp_path.unlink(missing_ok=True)
 
     def _prune_empty_directories(self) -> None:
         directories = {
@@ -604,6 +923,12 @@ def run_post_acquisition(
     )
 
     params.pop("prompt_func", None)
+
+    archive_id = params.get("archive_id")
+    if not isinstance(archive_id, str) or not archive_id.strip():
+        LOG.error("Parameter 'archive_id' is required for session archiving")
+        return 2
+    params["archive_id"] = archive_id.strip()
 
     def _prompt_value(message: str, default_value: Any) -> Any:
         try:
@@ -706,6 +1031,28 @@ def run_post_acquisition(
     else:
         LOG.info("Backup transfer disabled; originals will remain in session directory")
 
+    if move_to_network:
+        destination_state = _classify_destination(
+            network_dir,
+            session_uuid=(
+                str(params["session_uuid"])
+                if params.get("session_uuid") is not None
+                else None
+            ),
+            archive_id=(
+                str(params["archive_id"])
+                if params.get("archive_id") is not None
+                else None
+            ),
+        )
+        if destination_state != _DESTINATION_EMPTY:
+            confirmation = _prompt_value(
+                _existing_destination_prompt(destination_state), "no"
+            )
+            if not _interpret_bool(confirmation, False):
+                LOG.warning("Archive cancelled because the destination is not empty")
+                return 1
+
     include_patterns = params.get("include_patterns", defaults["include_patterns"])
     exclude_patterns = params.get("exclude_patterns", defaults["exclude_patterns"])
 
@@ -761,8 +1108,9 @@ def run_post_acquisition(
         return 2
 
     LOG.info(
-        "Archive complete. Success: %s, Deferred: %s, Failed: %s",
+        "Archive complete. Copied: %s, Verified: %s, Deferred: %s, Failed: %s",
         archiver.successful,
+        archiver.verified,
         archiver.deferred,
         archiver.failed,
     )
