@@ -1,6 +1,7 @@
 """Tests for the final post-acquisition SLAP2 upload gate."""
 
 import json
+import logging
 from pathlib import Path
 import sys
 from types import ModuleType
@@ -149,6 +150,62 @@ def test_explicit_session_is_prepared_and_default_upload_is_dispatched(tmp_path,
     )
     assert "Transfer-service dispatch accepted" in log_text
     assert "job-1" in log_text
+    assert "http://aind-data-transfer-service/jobs" in log_text
+
+
+@pytest.mark.parametrize(
+    ("upload_script_args", "upload_result", "expected_message", "unexpected_text"),
+    [
+        (
+            {"test_upload": True},
+            {"dry_run": False, "status_code": 200, "response": {"job_id": "dev-1"}},
+            "Check upload status at http://aind-data-transfer-service-dev/jobs",
+            "dry run succeeded",
+        ),
+        (
+            {"dry_run": True},
+            {"dry_run": True, "payload": {"upload_jobs": []}},
+            "SLAP2 upload dry run succeeded; no transfer job was submitted.",
+            "/jobs",
+        ),
+        (
+            {"validate_request": True},
+            {"dry_run": False, "validated_only": True, "status_code": 200},
+            "SLAP2 transfer request validation succeeded; no upload job was submitted.",
+            "/jobs",
+        ),
+    ],
+)
+def test_upload_outcome_message_matches_submission_mode(
+    tmp_path,
+    monkeypatch,
+    caplog,
+    upload_script_args,
+    upload_result,
+    expected_message,
+    unexpected_text,
+):
+    archive_root, _ = _ready_session(tmp_path)
+    _install_fake_onprem(monkeypatch, upload_result=upload_result)
+    caplog.set_level(logging.INFO, logger=slap2_uploader.__name__)
+
+    result = slap2_uploader.run_post_acquisition(
+        {
+            "automatic_upload": True,
+            "upload_session_dir": str(archive_root),
+            "upload_script_args": upload_script_args,
+        }
+    )
+
+    assert result == 0
+    assert expected_message in caplog.text
+    assert unexpected_text not in caplog.text
+    log_text = (archive_root / "launcher_metadata" / "upload.log").read_text(
+        encoding="utf-8"
+    )
+    assert expected_message in log_text
+    if upload_script_args.get("dry_run") or upload_script_args.get("validate_request"):
+        assert "Transfer-service dispatch accepted" not in log_text
 
 
 def test_declined_upload_keeps_generated_metadata_without_dispatching(

@@ -19,6 +19,8 @@ _LAUNCHER_OWNED_UPLOAD_ARGS = {
     "session_datetime",
     "upload_transfer_settings",
 }
+_PROD_TRANSFER_SERVICE_URL = "http://aind-data-transfer-service"
+_DEV_TRANSFER_SERVICE_URL = "http://aind-data-transfer-service-dev"
 
 def _read_json_object(path: Path, *, label: str) -> dict[str, Any]:
     """Read a required JSON object with an actionable error message."""
@@ -94,6 +96,34 @@ def _redacted_upload_script_args(args: Mapping[str, Any]) -> dict[str, Any]:
     if redacted.get("user_email") is not None:
         redacted["user_email"] = "<configured>"
     return redacted
+
+
+def _upload_outcome_message(
+    result: Any, upload_script_args: Mapping[str, Any]
+) -> tuple[str, bool]:
+    result_mapping = result if isinstance(result, Mapping) else {}
+    if result_mapping.get("dry_run") is True or upload_script_args.get("dry_run") is True:
+        return "SLAP2 upload dry run succeeded; no transfer job was submitted.", False
+    if (
+        result_mapping.get("validated_only") is True
+        or upload_script_args.get("validate_request") is True
+    ):
+        return (
+            "SLAP2 transfer request validation succeeded; no upload job was submitted.",
+            False,
+        )
+    custom_url = upload_script_args.get("transfer_service_url")
+    if custom_url:
+        endpoint = str(custom_url)
+    elif upload_script_args.get("test_upload") is True:
+        endpoint = _DEV_TRANSFER_SERVICE_URL
+    else:
+        endpoint = _PROD_TRANSFER_SERVICE_URL
+    return (
+        "Transfer-service upload request accepted. Check upload status at "
+        f"{endpoint.rstrip('/')}/jobs",
+        True,
+    )
 
 
 def _write_event(handle, message: str) -> None:
@@ -191,7 +221,9 @@ def run_post_acquisition(
 
     upload_log = session_root / "launcher_metadata" / "upload.log"
     dispatch_accepted = False
+    upload_operation_succeeded = False
     dispatch_result: Any = None
+    outcome_message: str | None = None
 
     try:
         upload_log.parent.mkdir(parents=True, exist_ok=True)
@@ -259,23 +291,36 @@ def run_post_acquisition(
                     session_datetime,
                     **upload_kwargs,
                 )
-                dispatch_accepted = True
                 dispatch_result = result
+                outcome_message, dispatch_accepted = _upload_outcome_message(
+                    result, upload_script_args
+                )
+                upload_operation_succeeded = True
                 _write_event(
                     handle,
-                    "Transfer-service dispatch accepted: "
+                    (
+                        "Transfer-service dispatch accepted: "
+                        if dispatch_accepted
+                        else "Upload operation result: "
+                    )
                     + json.dumps(result, sort_keys=True, default=str),
                 )
-                _write_event(handle, "Automatic SLAP2 upload completed successfully")
+                _write_event(handle, outcome_message)
+        if outcome_message is not None:
+            LOG.info(outcome_message)
         return 0
     except Exception as exc:  # noqa: BLE001 - preserve full post-acquisition record
-        if dispatch_accepted:
+        if upload_operation_succeeded:
             fallback_path = session_root / "upload_acceptance.json"
             try:
                 fallback_path.write_text(
                     json.dumps(
                         {
-                            "status": "accepted",
+                            "status": (
+                                "accepted"
+                                if dispatch_accepted
+                                else "completed_without_submission"
+                            ),
                             "recorded_at": datetime.now(timezone.utc).isoformat(),
                             "result": dispatch_result,
                             "upload_log_error": str(exc),
@@ -288,14 +333,16 @@ def run_post_acquisition(
                 )
             except OSError:
                 LOG.exception(
-                    "Transfer was accepted, but neither upload.log nor the "
-                    "fallback acceptance record could be updated"
+                    "Upload operation succeeded, but neither upload.log nor the "
+                    "fallback result record could be updated"
                 )
             LOG.warning(
-                "Transfer-service dispatch was accepted, but upload.log could "
+                "Upload operation succeeded, but upload.log could "
                 "not be updated: %s",
                 exc,
             )
+            if outcome_message is not None:
+                LOG.info(outcome_message)
             return 0
         try:
             with upload_log.open("a", encoding="utf-8", buffering=1) as handle:
