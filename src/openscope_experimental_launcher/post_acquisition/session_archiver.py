@@ -31,6 +31,9 @@ _DESTINATION_EMPTY = "empty"
 _DESTINATION_UNIDENTIFIED = "unidentified"
 _DESTINATION_DIFFERENT = "different_session"
 _DESTINATION_SAME = "same_session"
+_DEFAULT_MAX_RETRIES = 2
+_RESOURCE_USAGE_REL_PATH = "launcher_metadata/resource_usage.json"
+_LAUNCHER_LOG_REL_PATH = "launcher_metadata/launcher.log"
 
 
 def _classify_destination(
@@ -106,7 +109,7 @@ class SessionArchiver:
         exclude_patterns: Iterable[str] = (),
         dry_run: bool = False,
         skip_completed: bool = True,
-        max_retries: int = 2,
+        max_retries: int = _DEFAULT_MAX_RETRIES,
         remove_empty_dirs: bool = False,
         enable_network_copy: bool = True,
         enable_backup_copy: bool = True,
@@ -392,13 +395,28 @@ class SessionArchiver:
         return normalized
 
     def _iter_session_files(self) -> Iterable[Path]:
-        for path in self.session_dir.rglob("*"):
+        paths = [
+            path
+            for path in self.session_dir.rglob("*")
             if (
                 path.is_file()
                 and not self._is_manifest_path(path)
                 and self._should_transfer(path)
-            ):
-                yield path
+            )
+        ]
+
+        def archive_phase(path: Path) -> int:
+            rel = path.relative_to(self.session_dir).as_posix()
+            if rel == _LAUNCHER_LOG_REL_PATH:
+                return 3
+            if rel == _RESOURCE_USAGE_REL_PATH:
+                return 2
+            if rel.startswith("launcher_metadata/"):
+                return 1
+            return 0
+
+        paths.sort(key=archive_phase)
+        yield from paths
 
     def _is_manifest_path(self, path: Path) -> bool:
         """Return whether *path* is the live archiver manifest."""
@@ -885,7 +903,7 @@ def run_post_acquisition(
         "checksum_algo": "sha256",
         "dry_run": False,
         "skip_completed": True,
-        "max_retries": 2,
+        "max_retries": _DEFAULT_MAX_RETRIES,
         "remove_empty_dirs": False,
     }
     help_texts = {

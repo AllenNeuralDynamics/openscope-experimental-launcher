@@ -20,6 +20,66 @@ def _destination_manifests(network_dir):
     )
 
 
+def test_session_archiver_defaults_to_two_retries(tmp_path, monkeypatch):
+    session_dir = tmp_path / "session"
+    source = session_dir / "file.txt"
+    session_dir.mkdir()
+    source.write_text("payload", encoding="utf-8")
+    archiver = session_archiver.SessionArchiver(
+        session_dir,
+        tmp_path / "network",
+        tmp_path / "backup",
+        manifest_path=session_dir / "launcher_metadata" / "session_archiver_manifest.json",
+        enable_backup_copy=False,
+    )
+    copy_attempts = 0
+    copy_with_temp = archiver._copy_with_temp
+
+    def fail_first_two_copies(src, dest):
+        nonlocal copy_attempts
+        copy_attempts += 1
+        if copy_attempts <= 2:
+            raise OSError("transient copy failure")
+        copy_with_temp(src, dest)
+
+    monkeypatch.setattr(archiver, "_copy_with_temp", fail_first_two_copies)
+
+    archiver._process_single_file(source, Path("file.txt"), network_allowed=True)
+
+    assert archiver.max_retries == 2
+    assert copy_attempts == 3
+    assert (tmp_path / "network" / "file.txt").read_text(encoding="utf-8") == "payload"
+
+
+def test_session_archiver_processes_launcher_metadata_last(tmp_path):
+    session_dir = tmp_path / "session"
+    metadata_dir = session_dir / "launcher_metadata"
+    metadata_dir.mkdir(parents=True)
+    (session_dir / "first.dat").write_bytes(b"first")
+    (metadata_dir / "input_parameters.json").write_text("{}", encoding="utf-8")
+    (metadata_dir / "resource_usage.json").write_text("[]", encoding="utf-8")
+    (metadata_dir / "launcher.log").write_text("started", encoding="utf-8")
+    (session_dir / "last.dat").write_bytes(b"last")
+    archiver = session_archiver.SessionArchiver(
+        session_dir,
+        tmp_path / "network",
+        tmp_path / "backup",
+        manifest_path=metadata_dir / "session_archiver_manifest.json",
+    )
+
+    paths = [
+        path.relative_to(session_dir).as_posix()
+        for path in archiver._iter_session_files()
+    ]
+
+    assert paths[:2] == ["first.dat", "last.dat"]
+    assert paths[2:] == [
+        "launcher_metadata/input_parameters.json",
+        "launcher_metadata/resource_usage.json",
+        "launcher_metadata/launcher.log",
+    ]
+
+
 def test_session_archiver_transfers_and_verifies(tmp_path):
     session_dir = tmp_path / "session"
     network_dir = tmp_path / "network"
