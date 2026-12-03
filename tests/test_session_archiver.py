@@ -467,9 +467,35 @@ def test_dry_run_does_not_publish_network_completion(tmp_path):
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["archive_summary"]["status"] == "dry_run"
+    assert manifest["archive_summary"]["network_failed_files"] == 0
+    assert archiver.failed == 0
     assert archiver.network_run_manifest_path is not None
     assert not archiver.network_run_manifest_path.exists()
     assert not _destination_manifests(network_dir)
+
+
+def test_dry_run_returns_success_without_copying_files(tmp_path):
+    session_dir = tmp_path / "session"
+    network_dir = tmp_path / "network"
+    backup_dir = tmp_path / "backup"
+    session_dir.mkdir()
+    (session_dir / "file.dat").write_bytes(b"data")
+
+    exit_code = session_archiver.run_post_acquisition(
+        {
+            "session_dir": str(session_dir),
+            "network_dir": str(network_dir),
+            "backup_dir": str(backup_dir),
+            "session_uuid": "session-test",
+            "archive_id": "test-modality",
+            "dry_run": True,
+            "copy_to_backup": False,
+            "prompt_func": _default_prompt,
+        }
+    )
+
+    assert exit_code == 0
+    assert not (network_dir / "file.dat").exists()
 
 
 def test_atomic_manifest_write_retries_without_deleting_existing(

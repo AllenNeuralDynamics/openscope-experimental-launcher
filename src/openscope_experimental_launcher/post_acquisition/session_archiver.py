@@ -755,22 +755,23 @@ class SessionArchiver:
         pending_backup = 0
         files = self._manifest.get("files", {})
 
-        for rel_key in sorted(network_expected):
-            entry = files.get(rel_key)
-            if not isinstance(entry, dict) or entry.get("network_copy") is not True:
-                failed += 1
-                continue
-            status = entry.get("status")
-            if status not in {"complete", "pending_backup"}:
-                failed += 1
-                continue
-            network_path = entry.get("network_path")
-            if not network_path or not Path(str(network_path)).is_file():
-                failed += 1
-                continue
-            verified += 1
-            if status == "pending_backup":
-                pending_backup += 1
+        if not self.dry_run:
+            for rel_key in sorted(network_expected):
+                entry = files.get(rel_key)
+                if not isinstance(entry, dict) or entry.get("network_copy") is not True:
+                    failed += 1
+                    continue
+                status = entry.get("status")
+                if status not in {"complete", "pending_backup"}:
+                    failed += 1
+                    continue
+                network_path = entry.get("network_path")
+                if not network_path or not Path(str(network_path)).is_file():
+                    failed += 1
+                    continue
+                verified += 1
+                if status == "pending_backup":
+                    pending_backup += 1
 
         if self.dry_run:
             status = "dry_run"
