@@ -46,6 +46,12 @@ rig configuration TOML, and a parameter JSON file.
    python run_launcher.py --param_file params/example_minimalist_params.json
    ```
 
+   The parameter file can also be supplied positionally:
+
+   ```bash
+   python run_launcher.py params/example_minimalist_params.json
+   ```
+
 The launcher creates a session folder under `output_root_folder` and writes metadata into `launcher_metadata/`.
 
 ## Pipeline step failures

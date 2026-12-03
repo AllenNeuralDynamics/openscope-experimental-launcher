@@ -19,11 +19,22 @@ LAUNCHER_MAP = {
 
 def main():
     parser = argparse.ArgumentParser(description="Unified OpenScope Launcher")
-    parser.add_argument("--param_file", required=True, help="Path to parameter JSON file")
+    parser.add_argument("param_file", nargs="?", help="Path to parameter JSON file")
+    parser.add_argument(
+        "--param_file",
+        dest="named_param_file",
+        help="Path to parameter JSON file",
+    )
     args = parser.parse_args()
 
+    if args.param_file and args.named_param_file:
+        parser.error("parameter file must be supplied either positionally or with --param_file, not both")
+    param_file = args.named_param_file or args.param_file
+    if not param_file:
+        parser.error("parameter file is required")
+
     # Load params
-    with open(args.param_file, 'r') as f:
+    with open(param_file, 'r') as f:
         params = json.load(f)
 
     log_level = params.get("log_level")
@@ -44,7 +55,7 @@ def main():
     run_func = getattr(launcher_module, func_name)
 
     # Call the launcher
-    success = run_func(args.param_file, log_level=log_level)
+    success = run_func(param_file, log_level=log_level)
     return 0 if success else 1
 
 if __name__ == "__main__":
