@@ -688,6 +688,7 @@ def test_tcp_retry_wait_displays_countdown_without_timeout_wording(monkeypatch):
     )
 
     display = output.getvalue()
+    assert "retry 1" in display
     assert "retrying in 3s" in display
     assert "retrying in 2s" in display
     assert "retrying in 1s" in display
@@ -747,11 +748,11 @@ def test_interactive_checkpoint_progress_prints_only_state_changes(monkeypatch):
         lambda fallback: os.terminal_size((100, 24)),
     )
     config = checkpoint_sync.CheckpointConfig.resolve(
-        _settings("master", coordination="shared"),
+        _settings("master", coordination="shared", prompt_to_continue=True),
         defaults={"timeout_seconds": 2, "retry_interval_seconds": 0.1},
         launcher_params=_params(),
     )
-    progress = checkpoint_sync._WaitProgress(config, LOGGER, None, None)
+    progress = checkpoint_sync._WaitProgress(config, LOGGER, None, "next-step")
 
     progress.update({"master": "failure"})
     progress.update({"master": "failure"})
@@ -759,10 +760,61 @@ def test_interactive_checkpoint_progress_prints_only_state_changes(monkeypatch):
 
     display = output.getvalue()
     assert "\r" not in display
-    assert display.count("\n") == 2
+    assert display.count("\n") == 3
     assert "failed: master" in display
+    assert "\nPress C to FORCE continue" in display
+    assert "FORCE continue past synchronization checkpoint" in display
+    assert "abandon pending launchers" in display
+    assert "continue to 'next-step'" in display
     progress.finish_line()
-    assert output.getvalue().count("\n") == 2
+    assert output.getvalue().count("\n") == 3
+
+
+def test_release_progress_prints_only_participant_state_changes(monkeypatch):
+    class InteractiveOutput(io.StringIO):
+        def isatty(self):
+            return True
+
+    output = InteractiveOutput()
+    monkeypatch.setattr(checkpoint_sync.sys, "stdout", output)
+    config = checkpoint_sync.CheckpointConfig.resolve(
+        _settings(
+            "master",
+            coordination="tcp",
+            expected_participants=["master", "slave", "camera"],
+            prompt_to_continue=True,
+        ),
+        defaults=None,
+        launcher_params=_params(
+            session_sync_role="master",
+            session_sync_port=50091,
+        ),
+    )
+    progress = checkpoint_sync._ReleaseWaitProgress(
+        config,
+        LOGGER,
+        lambda _checkpoint, _participants: False,
+        ("slave", "camera"),
+        "next-step",
+    )
+
+    progress.update({"slave", "camera"}, {"slave", "camera"})
+    progress.update({"slave", "camera"}, {"slave", "camera"})
+    progress.update({"slave", "camera"}, {"slave"})
+    progress.update({"camera"}, set())
+    progress.update(set(), set())
+
+    display = output.getvalue()
+    assert display.count("\n") == 7
+    assert "waiting for release acknowledgements" in display
+    assert "connected: slave, camera" in display
+    assert "disconnected: camera" in display
+    assert "acknowledged: slave" in display
+    assert "acknowledged: slave, camera" in display
+    assert "\nPress C to FORCE continue" in display
+    assert "FORCE continue past synchronization checkpoint" in display
+    assert "without pending release acknowledgements" in display
+    assert "continue to 'next-step'" in display
 
 
 def test_tcp_slave_resends_failure_report_when_acknowledgement_is_missing():

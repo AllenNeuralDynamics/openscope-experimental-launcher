@@ -397,18 +397,27 @@ class _WaitProgress:
                 f"checked in: {_names(checked_in)} | failed: {_names(failures)} | "
                 f"waiting: {_names(pending)}"
             )
-            destination = (
-                f" to {self.next_step!r}" if self.next_step else ""
-            )
-            suffix = (
-                (
-                    "; press C to proceed independently past this checkpoint"
-                    if self.config.role == "slave"
-                    else f"; press C to abandon pending launchers and continue{destination}"
-                )
-                if self.config.prompt_to_continue
-                else ""
-            )
+            suffix = ""
+            if pending and self.config.prompt_to_continue:
+                if self.config.role == "slave":
+                    destination = (
+                        f" to {self.next_step!r}" if self.next_step else ""
+                    )
+                    suffix = (
+                        "\nPress C to FORCE continue independently past "
+                        f"synchronization checkpoint{destination}"
+                    )
+                elif self.next_step:
+                    suffix = (
+                        "\nPress C to FORCE continue past synchronization "
+                        "checkpoint, abandon pending launchers, and continue "
+                        f"to {self.next_step!r}"
+                    )
+                else:
+                    suffix = (
+                        "\nPress C to FORCE continue past synchronization "
+                        "checkpoint and abandon pending launchers"
+                    )
             print(display_message + suffix, flush=True)
         if state != self._last_state or now >= self._next_heartbeat:
             if self._interactive:
@@ -432,6 +441,91 @@ class _WaitProgress:
 
     def finish_line(self) -> None:
         return
+
+
+class _ReleaseWaitProgress:
+    """Print durable state changes while waiting for release acknowledgements."""
+
+    def __init__(
+        self,
+        config: CheckpointConfig,
+        logger: logging.Logger,
+        continue_prompt: Callable[[str, tuple[str, ...]], bool] | None,
+        participants: tuple[str, ...],
+        next_step: str | None,
+    ) -> None:
+        self.config = config
+        self.logger = logger
+        self.continue_prompt = continue_prompt
+        self.participants = participants
+        self.next_step = next_step
+        self._last_state: tuple[tuple[str, ...], tuple[str, ...]] | None = None
+        self._next_heartbeat = time.monotonic()
+        self.interactive = bool(
+            getattr(sys.stdout, "isatty", lambda: False)()
+        )
+
+    def update(
+        self,
+        awaiting_release: set[str],
+        connected_participants: set[str],
+    ) -> tuple[bool, tuple[str, ...]]:
+        waiting = tuple(
+            participant
+            for participant in self.config.expected_participants
+            if participant in awaiting_release
+        )
+        connected = tuple(
+            participant
+            for participant in self.config.expected_participants
+            if participant in awaiting_release
+            and participant in connected_participants
+        )
+        acknowledged = tuple(
+            participant
+            for participant in self.participants
+            if participant not in awaiting_release
+        )
+        disconnected = tuple(
+            participant
+            for participant in waiting
+            if participant not in connected_participants
+        )
+        state = (waiting, connected)
+        message = (
+            f"Checkpoint {self.config.checkpoint_id!r} waiting for release "
+            "acknowledgements | "
+            f"acknowledged: {_names(acknowledged)} | "
+            f"connected: {_names(connected)} | waiting: {_names(waiting)} | "
+            f"disconnected: {_names(disconnected)}"
+        )
+        if self.interactive and state != self._last_state:
+            suffix = ""
+            if waiting and self.config.prompt_to_continue:
+                suffix = (
+                    "\nPress C to FORCE continue past synchronization checkpoint "
+                    "without pending release acknowledgements"
+                )
+                if self.next_step:
+                    suffix += f" and continue to {self.next_step!r}"
+            print(message + suffix, flush=True)
+        now = time.monotonic()
+        if state != self._last_state or now >= self._next_heartbeat:
+            if self.interactive:
+                self.logger.debug(message)
+            else:
+                self.logger.warning(message)
+            self._last_state = state
+            self._next_heartbeat = now + max(
+                self.config.retry_interval_seconds, 300.0
+            )
+        continued = bool(
+            waiting
+            and self.config.prompt_to_continue
+            and self.continue_prompt is not None
+            and self.continue_prompt(self.config.checkpoint_id, waiting)
+        )
+        return continued, waiting
 
 
 def _default_continue_prompt(
@@ -981,12 +1075,42 @@ def _complete_tcp_master(
         for participant in results
         if participant != config.participant_id
     }
+    release_participants = tuple(
+        participant
+        for participant in config.expected_participants
+        if participant in awaiting_release
+    )
+    release_progress = _ReleaseWaitProgress(
+        config,
+        logger,
+        release_continue_prompt,
+        release_participants,
+        progress.next_step,
+    )
     release_deadline = max(
         deadline,
         time.monotonic() + max(min(config.retry_interval_seconds, 10.0), 1.0),
     )
-    next_release_status = time.monotonic()
+    retry_count = 1
+    retry_at = min(
+        time.monotonic() + config.retry_interval_seconds,
+        release_deadline,
+    )
+    retry_message = ""
     while awaiting_release:
+        _clear_status_line(retry_message)
+        retry_message = ""
+        continued, waiting = release_progress.update(
+            awaiting_release, set(channels)
+        )
+        if continued:
+            _record_release_override(config, waiting, progress, logger)
+            return _SynchronizationResult(
+                results,
+                operator_continued=operator_continued,
+                pending_participants=pending_participants,
+                unacknowledged_releases=waiting,
+            )
         for participant in tuple(awaiting_release):
             channel = channels.get(participant)
             if channel is None:
@@ -1022,29 +1146,12 @@ def _complete_tcp_master(
                 channel.close()
                 channels.pop(participant, None)
 
+        continued, waiting = release_progress.update(
+            awaiting_release, set(channels)
+        )
         if not awaiting_release:
             break
-        waiting = tuple(
-            participant
-            for participant in config.expected_participants
-            if participant in awaiting_release
-        )
-        now = time.monotonic()
-        if config.prompt_to_continue and now >= next_release_status:
-            logger.warning(
-                "Checkpoint %s waiting for release acknowledgement from %s; "
-                "press C to continue anyway",
-                config.checkpoint_id,
-                _names(waiting),
-            )
-            next_release_status = now + max(
-                config.retry_interval_seconds, 300.0
-            )
-        if (
-            config.prompt_to_continue
-            and release_continue_prompt is not None
-            and release_continue_prompt(config.checkpoint_id, waiting)
-        ):
+        if continued:
             _record_release_override(config, waiting, progress, logger)
             return _SynchronizationResult(
                 results,
@@ -1058,11 +1165,30 @@ def _complete_tcp_master(
                 f"Checkpoint {config.checkpoint_id!r} timed out waiting for release "
                 "acknowledgement from: " + ", ".join(sorted(awaiting_release))
             )
-        server.settimeout(min(remaining, config.retry_interval_seconds))
+        now = time.monotonic()
+        if now >= retry_at:
+            retry_count += 1
+            retry_at = min(
+                now + config.retry_interval_seconds,
+                release_deadline,
+            )
+        if release_progress.interactive:
+            seconds = max(1, math.ceil(retry_at - now))
+            retry_message = _render_status_line(
+                f"Checkpoint {config.checkpoint_id!r} release | "
+                f"retry {retry_count} | retrying in {seconds}s",
+                retry_message,
+            )
+        accept_interval = min(remaining, config.retry_interval_seconds)
+        if config.prompt_to_continue:
+            accept_interval = min(accept_interval, 0.25)
+        server.settimeout(accept_interval)
         try:
             conn, _ = server.accept()
         except socket.timeout:
             continue
+        _clear_status_line(retry_message)
+        retry_message = ""
         channel = JsonChannel(conn)
         try:
             payload = channel.receive(
@@ -1111,6 +1237,7 @@ def _complete_tcp_master(
                 channel.send({"type": "error", "reason": str(exc)})
             finally:
                 channel.close()
+    _clear_status_line(retry_message)
     return _SynchronizationResult(
         results,
         operator_continued=operator_continued,
@@ -1133,6 +1260,7 @@ def _tcp_slave(
     observed_reports: dict[str, CheckpointReport | str] = {
         config.participant_id: report
     }
+    retry_count = 0
     next_connection_log = time.monotonic()
     logger.info(
         "Submitting checkpoint %s %s report to TCP master %s:%s",
@@ -1273,6 +1401,7 @@ def _tcp_slave(
                 channel.close()
         remaining = deadline - time.monotonic()
         if remaining > 0:
+            retry_count += 1
             retry_pending: tuple[str, ...] = ()
 
             def _poll_continue() -> bool:
@@ -1286,6 +1415,7 @@ def _tcp_slave(
                 port=config.port,
                 delay_seconds=min(config.retry_interval_seconds, remaining),
                 deadline=deadline,
+                retry_count=retry_count,
                 continue_poll=_poll_continue,
             ):
                 _record_operator_continue(config, retry_pending, progress, logger)
@@ -1307,6 +1437,7 @@ def _wait_for_tcp_retry(
     port: int,
     delay_seconds: float,
     deadline: float,
+    retry_count: int = 1,
     continue_poll: Callable[[], bool] | None = None,
 ) -> bool:
     """Wait between connection attempts with a live interactive countdown."""
@@ -1327,7 +1458,7 @@ def _wait_for_tcp_retry(
             seconds = max(1, math.ceil(remaining))
             message = (
                 f"Checkpoint {checkpoint_id!r} | master unavailable | "
-                f"retrying in {seconds}s"
+                f"retry {retry_count} | retrying in {seconds}s"
             )
             last_message = _render_status_line(message, last_message)
         time.sleep(min(1.0, remaining))
