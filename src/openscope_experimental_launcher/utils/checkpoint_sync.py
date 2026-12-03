@@ -74,6 +74,7 @@ class CheckpointConfig:
         if not isinstance(settings, Mapping):
             raise CheckpointConfigurationError("synchronization must be an object")
         merged: dict[str, Any] = {
+            "coordination": "tcp",
             "timeout_seconds": DEFAULT_TIMEOUT_SECONDS,
             "retry_interval_seconds": DEFAULT_RETRY_INTERVAL_SECONDS,
             "on_partner_failure": DEFAULT_PARTNER_FAILURE,

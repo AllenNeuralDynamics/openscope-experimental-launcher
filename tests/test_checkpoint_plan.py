@@ -52,6 +52,27 @@ def test_collect_plan_inherits_defaults_and_preserves_pipeline_order():
     assert plan.checkpoints[0].role == "master"
 
 
+def test_collect_plan_defaults_to_tcp_and_all_handshake_participants():
+    plan = checkpoint_plan.collect_participant_plan(
+        {
+            "participant_id": "behavior",
+            "session_sync_role": "master",
+            "session_sync_port": 47001,
+            "post_acquisition_pipeline": [
+                {
+                    "module_path": "archive",
+                    "synchronization": {"checkpoint_id": "archives-complete"},
+                }
+            ],
+        }
+    )
+
+    assert plan.checkpoints[0].coordination == "tcp"
+    assert plan.checkpoints[0].expected_participants is None
+    assert plan.checkpoints[0].role == "master"
+    assert plan.checkpoints[0].port == 47001
+
+
 def test_expected_participants_default_to_all_handshake_launchers():
     result = checkpoint_plan.validate_checkpoint_plans(
         [

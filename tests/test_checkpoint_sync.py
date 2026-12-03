@@ -100,10 +100,27 @@ def test_tcp_continuation_prompt_defaults_to_every_operator():
     assert slave.prompt_to_continue is True
 
 
+def test_coordination_defaults_to_tcp():
+    config = checkpoint_sync.CheckpointConfig.resolve(
+        {
+            "checkpoint_id": "archive_complete",
+            "participant_id": "master",
+            "expected_participants": ["master", "slave"],
+        },
+        defaults=None,
+        launcher_params=_params(
+            session_sync_role="master",
+            session_sync_port=1234,
+        ),
+    )
+
+    assert config.coordination == "tcp"
+    assert config.uses_tcp is True
+
+
 @pytest.mark.parametrize(
     ("settings", "params", "message"),
     [
-        ({}, _params(), "coordination is required"),
         (
             _settings("other", coordination="tcp"),
             _params(session_sync_role="master", session_sync_port=1234),

@@ -156,6 +156,7 @@ def collect_participant_plan(params: Mapping[str, Any]) -> ParticipantPlan:
                 )
             merged = dict(defaults)
             merged.update(raw_settings)
+            merged.setdefault("coordination", "tcp")
             if "role" not in merged:
                 merged["role"] = params.get("session_sync_role")
             if str(merged.get("coordination") or "").casefold() == "tcp" and "port" not in merged:
