@@ -10,17 +10,20 @@ import logging
 import subprocess
 import time
 import re
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 # Import Windows-specific modules for process management
 try:
     import win32job
     import win32api
     import win32con
+
     WINDOWS_MODULES_AVAILABLE = True
 except ImportError:
     WINDOWS_MODULES_AVAILABLE = False
-    logging.warning("Windows modules not available. Process management will be limited.")
+    logging.warning(
+        "Windows modules not available. Process management will be limited."
+    )
 
 from .base_launcher import BaseLauncher
 from ..interfaces import bonsai_interface
@@ -30,25 +33,31 @@ from ..utils import git_manager
 class BonsaiLauncher(BaseLauncher):
     """
     Launcher for Bonsai-based OpenScope experiments.
-    
+
     Extends BaseLauncher with Bonsai-specific process creation and
-    Windows job object handling for enhanced process management.    """
-    
-    def __init__(self, param_file: Optional[str] = None, rig_config_path: Optional[str] = None):
+    Windows job object handling for enhanced process management."""
+
+    def __init__(
+        self,
+        param_file: Optional[str] = None,
+        rig_config_path: Optional[str] = None,
+        overrides: Optional[Dict[str, Any]] = None,
+    ):
         """Initialize the Bonsai launcher.
-        
+
         Args:
             param_file: Path to JSON file containing experiment-specific parameters.
             rig_config_path: Optional override path to rig config file.
         """
-        super().__init__(param_file, rig_config_path)
-        
+        super().__init__(param_file, rig_config_path, overrides)
+
         # Windows job object for process management
         self.hJob = None
         if WINDOWS_MODULES_AVAILABLE:
             self._setup_windows_job()
+
     # No additional Bonsai-specific error handling; BaseLauncher generic monitoring used.
-    
+
     def _setup_windows_job(self):
         """Set up Windows job object for process management."""
         try:
@@ -56,38 +65,40 @@ class BonsaiLauncher(BaseLauncher):
             extended_info = win32job.QueryInformationJobObject(
                 self.hJob, win32job.JobObjectExtendedLimitInformation
             )
-            extended_info['BasicLimitInformation']['LimitFlags'] = (
-                win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            )
+            extended_info["BasicLimitInformation"][
+                "LimitFlags"
+            ] = win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             win32job.SetInformationJobObject(
-                self.hJob, win32job.JobObjectExtendedLimitInformation, extended_info
+                self.hJob,
+                win32job.JobObjectExtendedLimitInformation,
+                extended_info,
             )
             logging.info("Windows job object created for process management")
         except Exception as e:
             logging.warning(f"Failed to create Windows job object: {e}")
             self.hJob = None
-    
+
     def _get_launcher_type_name(self) -> str:
         """Get the name of the launcher type for logging."""
         return "Bonsai"
-    
+
     def _resolve_bonsai_paths(self) -> Dict[str, str]:
         """
         Resolve all Bonsai-related paths relative to the repository.
-        
+
         Returns:
             Dictionary with resolved absolute paths for Bonsai components
         """
         repo_path = git_manager.get_repository_path(self.params)
         resolved_params = {}
-        
+
         # List of path parameters that should be resolved relative to repo
         path_params = [
-            'bonsai_exe_path',
-            'bonsai_setup_script', 
-            'bonsai_config_path'
+            "bonsai_exe_path",
+            "bonsai_setup_script",
+            "bonsai_config_path",
         ]
-        
+
         for param_name in path_params:
             param_value = self.params.get(param_name)
             if param_value:
@@ -96,10 +107,12 @@ class BonsaiLauncher(BaseLauncher):
                     resolved_params[param_name] = param_value
                 elif repo_path:
                     # Resolve relative to repository
-                    resolved_params[param_name] = os.path.join(repo_path, param_value)
+                    resolved_params[param_name] = os.path.join(
+                        repo_path, param_value
+                    )
                 else:
                     # No repository path available, use as-is
-                    resolved_params[param_name] = param_value                    
+                    resolved_params[param_name] = param_value
         return resolved_params
 
     def _get_script_path(self) -> str:
@@ -108,14 +121,20 @@ class BonsaiLauncher(BaseLauncher):
         Uses 'script_path' from params, resolves relative to repository path if not absolute.
         Raises RuntimeError if path is missing or file does not exist.
         """
-        script_path = self.params.get('script_path')
+        script_path = self.params.get("script_path")
         if not script_path:
-            raise RuntimeError("Missing 'script_path' parameter for Bonsai workflow")
+            raise RuntimeError(
+                "Missing 'script_path' parameter for Bonsai workflow"
+            )
         if os.path.isabs(script_path):
             candidate = script_path
         else:
             repo_root = git_manager.get_repository_path(self.params)
-            candidate = os.path.join(repo_root, script_path) if repo_root else script_path
+            candidate = (
+                os.path.join(repo_root, script_path)
+                if repo_root
+                else script_path
+            )
         if not os.path.isfile(candidate):
             raise RuntimeError(f"Bonsai workflow not found: {candidate}")
         logging.info(f"Using Bonsai workflow: {candidate}")
@@ -125,52 +144,56 @@ class BonsaiLauncher(BaseLauncher):
         """Assign Bonsai process to Windows job object."""
         if not (WINDOWS_MODULES_AVAILABLE and self.hJob and self.process):
             return
-            
+
         try:
             perms = win32con.PROCESS_TERMINATE | win32con.PROCESS_SET_QUOTA
             hProcess = win32api.OpenProcess(perms, False, self.process.pid)
             win32job.AssignProcessToJobObject(self.hJob, hProcess)
-            logging.info(f"Bonsai process {self.process.pid} assigned to job object")
+            logging.info(
+                f"Bonsai process {self.process.pid} assigned to job object"
+            )
         except Exception as e:
             logging.warning(f"Failed to assign process to job object: {e}")
-    
+
     def create_process(self) -> subprocess.Popen:
         """
         Create the Bonsai subprocess.
-        
+
         Returns:
             subprocess.Popen object for the running Bonsai workflow
         """
         # Resolve all Bonsai paths relative to repository
         resolved_paths = self._resolve_bonsai_paths()
-        
+
         # Create updated params with resolved paths
         bonsai_params = self.params.copy()
         bonsai_params.update(resolved_paths)
-        
+
         # Setup Bonsai environment (including installation if needed)
         if not bonsai_interface.setup_bonsai_environment(bonsai_params):
             raise RuntimeError("Failed to setup Bonsai environment")
-          # Get workflow path
+        # Get workflow path
         workflow_path = self._get_script_path()
-        
+
         # Construct arguments using BonsaiInterface
-        workflow_args = bonsai_interface.construct_workflow_arguments(self.params)
-        
+        workflow_args = bonsai_interface.construct_workflow_arguments(
+            self.params
+        )
+
         # Start workflow using BonsaiInterface
         process = bonsai_interface.start_workflow(
             workflow_path=workflow_path,
-            bonsai_exe_path=bonsai_params.get('bonsai_exe_path'),
+            bonsai_exe_path=bonsai_params.get("bonsai_exe_path"),
             arguments=workflow_args,
-            output_folder=self.output_session_folder
+            output_folder=self.output_session_folder,
         )
-        
+
         # Assign process to Windows job object if available
         if process and WINDOWS_MODULES_AVAILABLE and self.hJob:
             # Store process temporarily to use in _assign_to_job_object
             self.process = process
             self._assign_to_job_object()
-        
+
         return process
 
     def start_experiment(self) -> bool:
@@ -189,9 +212,11 @@ class BonsaiLauncher(BaseLauncher):
                     explicit operator prompt below.
                 - bonsai_failure_default (str): default action when prompting on failure. One of
                     "retry", "proceed", "abort". Defaults to "retry" when retries remain, otherwise "abort".
-                """
+        """
 
-        continue_on_failure = bool(self.params.get("bonsai_continue_on_failure", False))
+        continue_on_failure = bool(
+            self.params.get("bonsai_continue_on_failure", False)
+        )
 
         max_retries_raw = self.params.get("bonsai_max_retries", None)
         max_retries: Optional[int]
@@ -213,7 +238,9 @@ class BonsaiLauncher(BaseLauncher):
             try:
                 compiled_patterns.append(re.compile(str(pat)))
             except re.error:
-                logging.warning("Invalid regex in bonsai_retry_error_patterns: %r", pat)
+                logging.warning(
+                    "Invalid regex in bonsai_retry_error_patterns: %r", pat
+                )
 
         attempt = 1
         retries_used = 0
@@ -239,7 +266,9 @@ class BonsaiLauncher(BaseLauncher):
                 return False
 
             self._start_output_readers()
-            logging.info("Bonsai PID: %s", getattr(self.process, "pid", "unknown"))
+            logging.info(
+                "Bonsai PID: %s", getattr(self.process, "pid", "unknown")
+            )
 
             self._monitor_process()
             try:
@@ -251,21 +280,28 @@ class BonsaiLauncher(BaseLauncher):
 
             failure_reason = None
             if rc not in (None, 0):
-                acceptable = self.params.get("bonsai_acceptable_exit_codes", [])
+                acceptable = self.params.get(
+                    "bonsai_acceptable_exit_codes", []
+                )
                 if rc in acceptable:
                     logging.warning(
-                        "Bonsai exited with acceptable exit code %s — treating as success", rc
+                        "Bonsai exited with acceptable exit code %s — treating as success",
+                        rc,
                     )
                 else:
                     failure_reason = f"exit code {rc}"
             elif fail_on_stderr and getattr(self, "stderr_data", None):
                 failure_reason = "stderr output detected"
             elif compiled_patterns:
-                combined = (getattr(self, "stdout_data", []) or []) + (getattr(self, "stderr_data", []) or [])
+                combined = (getattr(self, "stdout_data", []) or []) + (
+                    getattr(self, "stderr_data", []) or []
+                )
                 for line in combined:
                     for cre in compiled_patterns:
                         if cre.search(str(line)):
-                            failure_reason = f"log matched pattern {cre.pattern!r}"
+                            failure_reason = (
+                                f"log matched pattern {cre.pattern!r}"
+                            )
                             break
                     if failure_reason:
                         break
@@ -273,7 +309,11 @@ class BonsaiLauncher(BaseLauncher):
             if failure_reason is None:
                 return True
 
-            remaining = None if max_retries is None else max(0, max_retries - retries_used)
+            remaining = (
+                None
+                if max_retries is None
+                else max(0, max_retries - retries_used)
+            )
             logging.error(
                 "Bonsai workflow failed (%s). Remaining retries: %s",
                 failure_reason,
@@ -290,7 +330,11 @@ class BonsaiLauncher(BaseLauncher):
             default_action = str(
                 self.params.get(
                     "bonsai_failure_default",
-                    "proceed" if continue_on_failure else ("retry" if can_retry else "abort"),
+                    (
+                        "proceed"
+                        if continue_on_failure
+                        else ("retry" if can_retry else "abort")
+                    ),
                 )
                 or ""
             ).lower()
@@ -331,7 +375,9 @@ class BonsaiLauncher(BaseLauncher):
 
             if action == "retry":
                 if not can_retry:
-                    logging.error("Retry selected but maximum retries have been reached.")
+                    logging.error(
+                        "Retry selected but maximum retries have been reached."
+                    )
                     action = "abort"
                 else:
                     if retry_delay > 0:
@@ -341,14 +387,18 @@ class BonsaiLauncher(BaseLauncher):
                     continue
 
             if action == "proceed":
-                logging.warning("Bonsai failure ignored; continuing session flow after failure.")
+                logging.warning(
+                    "Bonsai failure ignored; continuing session flow after failure."
+                )
                 return True
 
             return False
 
     def check_experiment_success(self) -> bool:
         """Return True if Bonsai exited cleanly or with an acceptable exit code."""
-        rc = getattr(self.process, "returncode", None) if self.process else None
+        rc = (
+            getattr(self.process, "returncode", None) if self.process else None
+        )
         if rc == 0:
             return True
         acceptable = self.params.get("bonsai_acceptable_exit_codes", [])
@@ -358,9 +408,14 @@ class BonsaiLauncher(BaseLauncher):
 
     # No _start_output_readers override; inherit BaseLauncher behavior for stdout/stderr logging.
 
-def run_from_params(param_file, *, log_level=None):
+
+def run_from_params(param_file, *, log_level=None, overrides=None):
     """
     Module-level entry point for the unified launcher wrapper.
     Calls BonsaiLauncher.run_from_params.
     """
-    return BonsaiLauncher.run_from_params(param_file, log_level=log_level)
+    return BonsaiLauncher.run_from_params(
+        param_file,
+        log_level=log_level,
+        overrides=overrides,
+    )

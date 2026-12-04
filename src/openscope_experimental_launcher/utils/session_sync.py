@@ -10,6 +10,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from . import checkpoint_plan
+
 
 class JsonChannel:
     """Exchange newline-delimited JSON payloads on a socket."""
@@ -95,7 +97,31 @@ def master_sync(
 
     channels = _await_slaves(config, session_key, logger)
     try:
-        _broadcast_session_name(channels, session_key, session_name, config, logger)
+        try:
+            local_plan = checkpoint_plan.collect_participant_plan(params)
+            validated_plan = checkpoint_plan.validate_checkpoint_plans(
+                [local_plan]
+                + [
+                    checkpoint_plan.ParticipantPlan.from_mapping(entry["plan"])
+                    for entry in channels
+                ]
+            )
+        except Exception as exc:
+            for entry in channels:
+                _safe_send(
+                    entry["channel"],
+                    {"status": "error", "reason": f"checkpoint_plan: {exc}"},
+                )
+            raise
+        _store_validated_plan(params, validated_plan)
+        _broadcast_session_name(
+            channels,
+            session_key,
+            session_name,
+            config,
+            validated_plan,
+            logger,
+        )
     finally:
         for entry in channels:
             entry["channel"].close()
@@ -121,24 +147,34 @@ def slave_sync(params: Dict[str, Any], logger: logging.Logger) -> str:
         raise TimeoutError("Unable to connect to session sync master before timeout")
 
     try:
+        local_plan = checkpoint_plan.collect_participant_plan(params)
         channel.send(
             {
                 "session_key": session_key,
                 "state": "ready",
                 "role": "slave",
                 "node_name": config.node_name,
+                "checkpoint_plan": local_plan.to_dict(),
             }
         )
 
         announcement = channel.receive(config.ack_timeout)
         if announcement.get("status") != "announce":
-            raise RuntimeError("Session sync master returned unexpected payload")
+            reason = announcement.get("reason") or "unexpected payload"
+            raise RuntimeError(f"Session sync master rejected startup: {reason}")
         if announcement.get("session_key") != session_key:
             raise RuntimeError("Session sync master announced mismatched session key")
 
         session_name = announcement.get("session_name")
         if not session_name:
             raise RuntimeError("Session sync master did not provide a session name")
+        raw_validated_plan = announcement.get("checkpoint_plan")
+        if not isinstance(raw_validated_plan, dict):
+            raise RuntimeError("Session sync master did not provide a checkpoint plan")
+        validated_plan = checkpoint_plan.ValidatedCheckpointPlan.from_mapping(
+            raw_validated_plan
+        )
+        _store_validated_plan(params, validated_plan)
 
         channel.send(
             {
@@ -309,7 +345,16 @@ def _await_slaves(
                 continue
 
             logger.info("Session sync slave %s connected from %s", node_name, addr)
-            channels.append({"channel": channel, "node": node_name})
+            raw_plan = payload.get("checkpoint_plan")
+            if not isinstance(raw_plan, dict):
+                logger.warning(
+                    "Session sync slave %s omitted checkpoint plan; rejecting connection",
+                    node_name,
+                )
+                _safe_send(channel, {"status": "error", "reason": "missing_checkpoint_plan"})
+                channel.close()
+                continue
+            channels.append({"channel": channel, "node": node_name, "plan": raw_plan})
 
             if time.time() >= next_status and len(channels) < config.expected_slaves:
                 logger.warning(
@@ -329,6 +374,7 @@ def _broadcast_session_name(
     session_key: str,
     session_name: str,
     config: MasterConfig,
+    validated_plan: checkpoint_plan.ValidatedCheckpointPlan,
     logger: logging.Logger,
 ) -> None:
     announcement = {
@@ -337,6 +383,7 @@ def _broadcast_session_name(
         "session_name": session_name,
         "expected_slaves": config.expected_slaves,
         "master": config.node_name,
+        "checkpoint_plan": validated_plan.to_dict(),
     }
     for entry in channels:
         entry["channel"].send(announcement)
@@ -404,3 +451,12 @@ def _safe_send(channel: JsonChannel, payload: Dict[str, Any]) -> None:
         channel.send(payload)
     except Exception:
         pass
+
+
+def _store_validated_plan(
+    params: Dict[str, Any],
+    plan: checkpoint_plan.ValidatedCheckpointPlan,
+) -> None:
+    """Expose validated startup facts to runtime checkpoint resolution."""
+    params["_synchronization_participants"] = list(plan.participants)
+    params["_validated_synchronization_plan"] = plan.to_dict()
