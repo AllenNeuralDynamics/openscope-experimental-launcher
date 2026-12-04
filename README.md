@@ -52,6 +52,27 @@ rig configuration TOML, and a parameter JSON file.
    python run_launcher.py params/example_minimalist_params.json
    ```
 
+   To select and inspect one or more parameter packs in a desktop GUI:
+
+   ```bash
+   python run_launcher.py --params_gui --param_pack_folder C:\path\to\packs
+   ```
+
+   The GUI starts selected packs concurrently in separate Windows consoles so
+   synchronized launchers can coordinate normally. If `--param_pack_folder`
+   is omitted, the file picker starts in the launcher repository.
+
+   Mouse and operator IDs can be supplied for either launch mode:
+
+   ```bash
+   python run_launcher.py params/example_minimalist_params.json --subject_id 123456 --operator_id operator.name
+   python run_launcher.py --params_gui --subject_id 123456 --operator_id operator.name
+   ```
+
+   GUI mode prompts once for any missing identity values. Pressing **OK**
+   forwards both fields to every launcher instance; pressing **Cancel** leaves
+   missing values unset so the individual launcher consoles prompt normally.
+
 The launcher creates a session folder under `output_root_folder` and writes metadata into `launcher_metadata/`.
 
 ## Pipeline step failures
