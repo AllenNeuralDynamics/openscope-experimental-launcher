@@ -66,6 +66,40 @@ def test_start_launcher_processes_starts_all_without_waiting(
     ]
 
 
+def test_start_launcher_processes_titles_include_launcher_identity(
+    tmp_path, monkeypatch
+):
+    script = tmp_path / "run_launcher.py"
+    script.write_text("", encoding="utf-8")
+    with_participant = tmp_path / "behavior.json"
+    with_participant.write_text(
+        json.dumps({"launcher": "bonsai", "participant_id": "behavior"}),
+        encoding="utf-8",
+    )
+    without_participant = tmp_path / "imaging.json"
+    without_participant.write_text(
+        json.dumps({"launcher": "matlab"}), encoding="utf-8"
+    )
+    calls = []
+
+    def fake_popen(command, **kwargs):
+        calls.append((command, kwargs))
+        return object()
+
+    monkeypatch.setattr(params_gui.subprocess, "Popen", fake_popen)
+
+    params_gui.start_launcher_processes(
+        [with_participant, without_participant], script
+    )
+
+    assert [
+        call[1]["env"][params_gui.CONSOLE_TITLE_ENV] for call in calls
+    ] == [
+        "OpenScope Experiment Launcher: behavior (behavior)",
+        "OpenScope Experiment Launcher: imaging (matlab)",
+    ]
+
+
 def test_start_launcher_processes_forwards_identity(tmp_path, monkeypatch):
     script = tmp_path / "run_launcher.py"
     script.write_text("", encoding="utf-8")

@@ -38,6 +38,21 @@ class ParamPackError(ValueError):
     """Raised when a selected file is not a usable parameter pack."""
 
 
+def _launcher_identity(payload: dict[str, Any]) -> str | None:
+    """Return the pack's identity: participant_id, falling back to launcher."""
+    for key in ("participant_id", "launcher"):
+        identity = str(payload.get(key) or "").strip()
+        if identity:
+            return identity
+    return None
+
+
+def _pack_display_label(param_path: Path, payload: dict[str, Any] | None) -> str:
+    """Return ``stem (identity)`` for a pack, or just the stem."""
+    identity = _launcher_identity(payload) if payload else None
+    return f"{param_path.stem} ({identity})" if identity else param_path.stem
+
+
 def load_param_pack(path: Path | str) -> dict[str, Any]:
     """Load a JSON parameter pack and require a top-level object."""
     param_path = Path(path)
@@ -89,8 +104,13 @@ def start_launcher_processes(
                 subprocess.list2cmdline(command),
             ]
         child_environment = os.environ.copy()
+        try:
+            payload = load_param_pack(param_path)
+        except ParamPackError:
+            payload = None
         child_environment[CONSOLE_TITLE_ENV] = (
-            f"OpenScope Experiment Launcher: {param_path.stem}"
+            "OpenScope Experiment Launcher: "
+            f"{_pack_display_label(param_path, payload)}"
         )
         process = subprocess.Popen(
             command,
@@ -362,13 +382,14 @@ class ParamsGuiApp:
         tab.columnconfigure(0, weight=1)
         tab.rowconfigure(2, weight=1)
         self._tab_paths[tab] = path
+        pack_label = _pack_display_label(path, payload)
 
         heading = ttk.Frame(tab)
         heading.grid(row=0, column=0, sticky="ew", pady=(0, 4))
         heading.columnconfigure(0, weight=1)
         ttk.Label(
             heading,
-            text=path.stem,
+            text=pack_label,
             style="PackTitle.TLabel",
         ).grid(row=0, column=0, sticky="w")
         ttk.Button(
@@ -414,7 +435,7 @@ class ParamsGuiApp:
         self.notebook.insert(
             new_tab_index,
             tab,
-            text=path.stem,
+            text=pack_label,
         )
         self.notebook.select(tab)
 
