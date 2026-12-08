@@ -57,7 +57,7 @@ dev = [
     'pytest-xdist'
 ]
 matlab = [
-    'matlabengine'
+    'matlabengine==24.2.2'
 ]
 # Backward-compatible SLAP2 rig extra. slap2_onprem_handling[upload] is a
 # regular dependency because slap2_uploader is built in. Keep this explicit Qt
