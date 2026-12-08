@@ -8,6 +8,7 @@ Windows-specific optimizations.
 import os
 import logging
 import subprocess
+import sys
 import time
 import re
 from typing import Any, Dict, Optional
@@ -212,6 +213,13 @@ class BonsaiLauncher(BaseLauncher):
                     explicit operator prompt below.
                 - bonsai_failure_default (str): default action when prompting on failure. One of
                     "retry", "proceed", "abort". Defaults to "retry" when retries remain, otherwise "abort".
+
+                Operator interrupts (Ctrl+C) are not treated as workflow
+                failures: the prompt reports the interrupt and defaults to
+                abort. If no operator input can be read at all, the launcher
+                falls back to abort rather than retrying unattended, unless
+                the pack explicitly sets bonsai_failure_default or
+                bonsai_continue_on_failure.
         """
 
         continue_on_failure = bool(
@@ -278,8 +286,19 @@ class BonsaiLauncher(BaseLauncher):
 
             rc = getattr(self.process, "returncode", None)
 
+            # Distinguish an operator interrupt (Ctrl+C) from a genuine
+            # workflow failure: the signal handler sets _sigint_received
+            # and terminates Bonsai, which otherwise looks like a crash.
+            interrupted = bool(getattr(self, "_sigint_received", False))
+            if interrupted:
+                # Clear so a fresh Ctrl+C can be registered if the
+                # operator chooses to retry.
+                self._sigint_received = False
+
             failure_reason = None
-            if rc not in (None, 0):
+            if interrupted and rc not in (None, 0):
+                failure_reason = "interrupted by operator (Ctrl+C)"
+            elif rc not in (None, 0):
                 acceptable = self.params.get(
                     "bonsai_acceptable_exit_codes", []
                 )
@@ -314,11 +333,16 @@ class BonsaiLauncher(BaseLauncher):
                 if max_retries is None
                 else max(0, max_retries - retries_used)
             )
-            logging.error(
-                "Bonsai workflow failed (%s). Remaining retries: %s",
-                failure_reason,
-                "unlimited" if remaining is None else str(remaining),
-            )
+            if interrupted:
+                logging.warning(
+                    "Bonsai workflow stopped: %s.", failure_reason
+                )
+            else:
+                logging.error(
+                    "Bonsai workflow failed (%s). Remaining retries: %s",
+                    failure_reason,
+                    "unlimited" if remaining is None else str(remaining),
+                )
 
             # Surface some context for the operator.
             tail = (getattr(self, "stderr_data", []) or [])[-10:]
@@ -342,6 +366,10 @@ class BonsaiLauncher(BaseLauncher):
                 default_action = "retry" if can_retry else "abort"
             if default_action == "retry" and not can_retry:
                 default_action = "abort"
+            if interrupted:
+                # The operator explicitly stopped the workflow; never
+                # default an interrupt to retry.
+                default_action = "abort"
 
             prompt_options = []
             if can_retry:
@@ -350,17 +378,32 @@ class BonsaiLauncher(BaseLauncher):
             prompt_options.append("[a]bort")
             prompt_str = " / ".join(prompt_options)
 
-            try:
-                from openscope_experimental_launcher.utils import param_utils
-
-                raw = param_utils.get_user_input(
-                    f"Bonsai workflow failed ({failure_reason}). {prompt_str}?",
-                    default=default_action[0] if default_action else None,
-                    cast_func=str,
+            event = "was interrupted" if interrupted else "failed"
+            ans, answered = self._prompt_operator(
+                f"Bonsai workflow {event} ({failure_reason}). {prompt_str}?",
+                default_action,
+            )
+            if not answered:
+                # No operator could be reached. Never silently retry:
+                # fall back to abort unless the pack explicitly opted
+                # into another unattended behavior.
+                silent_default = "abort"
+                if not interrupted:
+                    explicit = str(
+                        self.params.get("bonsai_failure_default") or ""
+                    ).lower()
+                    if explicit in {"retry", "proceed", "abort"}:
+                        silent_default = explicit
+                    elif continue_on_failure:
+                        silent_default = "proceed"
+                if silent_default == "retry" and not can_retry:
+                    silent_default = "abort"
+                logging.warning(
+                    "No operator input available for the failure prompt; "
+                    "defaulting to %s.",
+                    silent_default,
                 )
-                ans = str(raw).strip().lower()
-            except Exception:
-                ans = default_action
+                ans = silent_default
 
             choice_map = {
                 "r": "retry",
@@ -393,6 +436,51 @@ class BonsaiLauncher(BaseLauncher):
                 return True
 
             return False
+
+    def _prompt_operator(self, prompt: str, default: str) -> tuple:
+        """Ask the operator a question, surviving a console interrupt.
+
+        Returns ``(answer, answered)``. ``answered`` is False when no
+        input could be read (non-interactive session or unusable console);
+        the caller must then choose a safe default.
+
+        A console Ctrl+C can leave ``sys.stdin`` unreadable even though the
+        console itself is fine, so on Windows a fresh ``CONIN$`` handle is
+        tried before giving up. A further Ctrl+C while the prompt is open
+        is treated as an explicit abort.
+        """
+        full_prompt = f"{prompt} [{default}]: "
+        try:
+            raw = input(full_prompt)
+            return (raw.strip().lower() or default, True)
+        except KeyboardInterrupt:
+            logging.warning("Prompt interrupted (Ctrl+C); aborting.")
+            return ("abort", True)
+        except (EOFError, OSError, RuntimeError):
+            pass
+
+        if os.name == "nt":
+            try:
+                # Only grab the console keyboard when stdin was not
+                # deliberately redirected (e.g. scripted/automated runs).
+                interactive = sys.stdin is None or sys.stdin.isatty()
+            except Exception:
+                interactive = True
+            if interactive:
+                try:
+                    with open(
+                        "CONIN$", encoding="utf-8", errors="replace"
+                    ) as console_in:
+                        print(full_prompt, end="", flush=True)
+                        line = console_in.readline()
+                    if line:
+                        return (line.strip().lower() or default, True)
+                except KeyboardInterrupt:
+                    logging.warning("Prompt interrupted (Ctrl+C); aborting.")
+                    return ("abort", True)
+                except OSError:
+                    pass
+        return (default, False)
 
     def check_experiment_success(self) -> bool:
         """Return True if Bonsai exited cleanly or with an acceptable exit code."""
