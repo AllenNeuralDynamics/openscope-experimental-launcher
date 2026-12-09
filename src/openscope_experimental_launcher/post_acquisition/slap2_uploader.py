@@ -22,6 +22,7 @@ _LAUNCHER_OWNED_UPLOAD_ARGS = {
 _PROD_TRANSFER_SERVICE_URL = "http://aind-data-transfer-service"
 _DEV_TRANSFER_SERVICE_URL = "http://aind-data-transfer-service-dev"
 
+
 def _read_json_object(path: Path, *, label: str) -> dict[str, Any]:
     """Read a required JSON object with an actionable error message."""
     if not path.is_file():
@@ -84,6 +85,9 @@ def _resolve_upload_script_args(
     user_email = args.get("user_email")
     if user_email is not None and not isinstance(user_email, str):
         raise TypeError("user_email must be a string when provided")
+    project = args.get("project")
+    if project is not None and not isinstance(project, str):
+        raise TypeError("project must be a string when provided")
 
     # Preserve the existing safe default while allowing an explicit override.
     args.setdefault("force", False)
@@ -179,7 +183,10 @@ def run_post_acquisition(
 
     This module intentionally does not inspect acquisition state, archiver
     manifests, or synchronization results. Pipeline ordering and failure
-    policies determine whether it is invoked.
+    policies determine whether it is invoked. An explicit
+    ``upload_script_args.project`` is forwarded as an in-memory project-name
+    override during metadata generation and upload dispatch; this module never
+    rewrites a source ``project.json``.
     """
     merged = dict(params)
     if overrides:
@@ -257,9 +264,16 @@ def run_post_acquisition(
 
                 _write_event(handle, "Metadata generation started")
                 _copy_root_instrument_if_needed(session_root)
+                project_name_override = upload_script_args.get("project")
+                generation_kwargs = (
+                    {"project_name_override": project_name_override}
+                    if project_name_override
+                    else {}
+                )
                 subject_id, session_datetime = generate_metadata_jsons(
                     str(merged.get("session_uuid") or session_root.name),
                     session_root,
+                    **generation_kwargs,
                 )
                 validate_raw_file_structure(session_root)
                 _write_event(handle, "Metadata generation and local validation completed")

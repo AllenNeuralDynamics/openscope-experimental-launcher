@@ -41,8 +41,9 @@ def _install_fake_onprem(monkeypatch, *, upload_result=None, upload_error=None):
     module = ModuleType("slap2_onprem_handling.upload_slap2")
     calls = {}
 
-    def generate_metadata_jsons(session_id, session_path):
+    def generate_metadata_jsons(session_id, session_path, **kwargs):
         calls["generate"] = (session_id, Path(session_path))
+        calls["generate_kwargs"] = kwargs
         (Path(session_path) / "acquisition.json").write_text("{}", encoding="utf-8")
         return "123456", "2026-01-02T03:04:05Z"
 
@@ -67,6 +68,16 @@ def _install_fake_onprem(monkeypatch, *, upload_result=None, upload_error=None):
     monkeypatch.setitem(sys.modules, "slap2_onprem_handling", package)
     monkeypatch.setitem(sys.modules, "slap2_onprem_handling.upload_slap2", module)
     return calls
+
+
+def test_installed_onprem_api_supports_project_override():
+    import inspect
+
+    from slap2_onprem_handling.upload_slap2 import generate_metadata_jsons
+
+    signature = inspect.signature(generate_metadata_jsons)
+
+    assert "project_name_override" in signature.parameters
 
 
 def test_disabled_upload_returns_success_without_inspecting_session(tmp_path):
@@ -135,6 +146,7 @@ def test_explicit_session_is_prepared_and_default_upload_is_dispatched(tmp_path,
 
     assert result == 0
     assert calls["generate"] == ("session-id", archive_root)
+    assert calls["generate_kwargs"] == {}
     assert calls["validate"] == archive_root
     assert calls["upload"] == (
         archive_root,
@@ -151,6 +163,35 @@ def test_explicit_session_is_prepared_and_default_upload_is_dispatched(tmp_path,
     assert "Transfer-service dispatch accepted" in log_text
     assert "job-1" in log_text
     assert "http://aind-data-transfer-service/jobs" in log_text
+
+
+def test_explicit_project_is_used_without_modifying_project_json(
+    tmp_path, monkeypatch
+):
+    archive_root, _ = _ready_session(tmp_path)
+    project_path = archive_root / "behavior" / "project.json"
+    original_project = {
+        "project_name": "Recorded Project",
+        "protocol_id": "2415",
+        "operator": "operator.name",
+    }
+    _write_json(project_path, original_project)
+    calls = _install_fake_onprem(monkeypatch)
+
+    result = slap2_uploader.run_post_acquisition(
+        {
+            "automatic_upload": True,
+            "upload_session_dir": str(archive_root),
+            "upload_script_args": {"project": "Explicit Project"},
+        }
+    )
+
+    assert result == 0
+    assert calls["generate_kwargs"] == {
+        "project_name_override": "Explicit Project"
+    }
+    assert calls["upload"][3]["project"] == "Explicit Project"
+    assert json.loads(project_path.read_text(encoding="utf-8")) == original_project
 
 
 @pytest.mark.parametrize(
@@ -335,6 +376,10 @@ def test_upload_script_args_are_forwarded_and_sensitive_values_are_redacted(
     ("params", "expected_error"),
     [
         ({"upload_script_args": ["invalid"]}, "must be a JSON object"),
+        (
+            {"upload_script_args": {"project": 123}},
+            "project must be a string",
+        ),
         (
             {"upload_script_args": {"session_path": "forbidden"}},
             "cannot override launcher-owned argument(s): session_path",

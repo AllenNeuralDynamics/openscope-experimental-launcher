@@ -4569,7 +4569,7 @@ wheels = [
 [[package]]
 name = "slap2-onprem-handling"
 version = "0.4.0"
-source = { git = "https://github.com/AllenNeuralDynamics/slap2_onprem_handling?rev=main#bfa7a2bc2c107b7e1517c71d3a5a8b46b764db5e" }
+source = { git = "https://github.com/AllenNeuralDynamics/slap2_onprem_handling?rev=main#c3f4c094ce71e501aed24bf2aa45be5aba6af362" }
 dependencies = [
     { name = "requests" },
 ]

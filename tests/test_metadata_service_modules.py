@@ -134,6 +134,39 @@ def test_metadata_project_validator_validation_warning(monkeypatch, base_params)
     assert record["metadata_response"] == payload
 
 
+def test_metadata_project_validator_warning_honors_explicit_path(
+    monkeypatch, base_params, tmp_path
+):
+    payload = {"detail": "validation errors"}
+
+    def fake_get(url, params=None, headers=None, timeout=None):  # noqa: D401
+        return _DummyResponse(
+            status_code=400,
+            json_data=payload,
+            text=json.dumps(payload),
+        )
+
+    monkeypatch.setattr(
+        metadata_api,
+        "requests",
+        type("R", (), {"get": staticmethod(fake_get)}),
+    )
+    output_path = tmp_path / "behavior" / "project.json"
+    params = {
+        **base_params,
+        "metadata_project_name": "Atlas",
+        "metadata_project_path": str(output_path),
+    }
+
+    exit_code = metadata_project_validator.run_pre_acquisition(params)
+
+    assert exit_code == 0
+    record = json.loads(output_path.read_text(encoding="utf-8"))
+    assert record["project_name"] == "Atlas"
+    assert record["metadata_response"] == payload
+    assert not (Path(base_params["output_session_folder"]) / "project.json").exists()
+
+
 def test_metadata_project_validator_prompt_selection_success(monkeypatch, base_params):
     def fake_get(url, params=None, headers=None, timeout=None):  # noqa: D401
         return _DummyResponse(json_data=["Discovery", "Atlas"])
