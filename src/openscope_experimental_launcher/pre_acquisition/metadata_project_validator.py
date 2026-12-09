@@ -86,6 +86,7 @@ def run_pre_acquisition(param_source: Any, overrides: Optional[Mapping[str, Any]
     project_name: Optional[str] = None
     protocol_id: Optional[str] = None
     operator_name: Optional[str] = None
+    output_path: Optional[Path] = None
     try:
         params = _load_params(param_source, overrides)
         base_url = metadata_api.resolve_base_url(params)
@@ -196,18 +197,20 @@ def run_pre_acquisition(param_source: Any, overrides: Optional[Mapping[str, Any]
     except metadata_api.MetadataServiceError as exc:
         if exc.status_code == 400:
             payload = exc.payload if exc.payload is not None else exc.body or ""
-            if session_folder is None:
-                try:
-                    session_folder = _resolve_session_folder(params)
-                except Exception:  # noqa: BLE001
-                    session_folder = None
             logging.warning(
                 "Project validation returned HTTP 400 for '%s'. Response content:\n%s",
                 project_name or "<unknown>",
                 _format_payload(payload),
             )
-            if session_folder:
-                output_path = session_folder / "project.json"
+            if output_path is None:
+                if session_folder is None:
+                    try:
+                        session_folder = _resolve_session_folder(params)
+                    except Exception:  # noqa: BLE001
+                        session_folder = None
+                if session_folder:
+                    output_path = session_folder / "project.json"
+            if output_path is not None:
                 record = {"project_name": project_name, "protocol_id": protocol_id, "operator": operator_name}
                 record["metadata_response"] = payload
                 _write_payload(output_path, record)
