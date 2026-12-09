@@ -73,6 +73,30 @@ def test_requires_session_archiver_archive_id_before_acquisition(tmp_path, monke
         launcher._validate_pipeline_modules()
 
 
+def test_session_archiver_archive_id_falls_back_to_participant_id(
+    tmp_path, monkeypatch
+):
+    """Validation must accept the participant_id fallback the archiver uses."""
+    launcher = _launcher(
+        tmp_path,
+        monkeypatch,
+        post=[
+            {
+                "module_type": "launcher_module",
+                "module_path": "session_archiver",
+                "module_parameters": {
+                    "session_dir": "{output_session_folder}",
+                    "network_dir": "network",
+                    "backup_dir": "backup",
+                },
+            }
+        ],
+    )
+    launcher.params["participant_id"] = "behavior-videos"
+
+    launcher._validate_pipeline_modules()
+
+
 def test_validates_repository_script_module_path(tmp_path, monkeypatch):
     launcher = _launcher(
         tmp_path,

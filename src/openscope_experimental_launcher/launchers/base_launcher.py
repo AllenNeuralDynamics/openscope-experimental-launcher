@@ -662,14 +662,17 @@ class BaseLauncher:
                             module_parameters.get("archive_id")
                             if isinstance(module_parameters, dict)
                             else None
-                        )
+                        # The archiver falls back to the launcher-level
+                        # participant_id; mirror that here.
+                        ) or self.params.get("participant_id")
                         if (
                             not isinstance(archive_id, str)
                             or not archive_id.strip()
                         ):
                             errors.append(
-                                f"{location}: session_archiver module_parameters "
-                                "requires a nonempty archive_id"
+                                f"{location}: session_archiver requires a "
+                                "nonempty archive_id (module_parameters) or "
+                                "participant_id (launcher params)"
                             )
                 elif not repository_path:
                     errors.append(
