@@ -8,6 +8,7 @@ Interface-specific functionality is delegated to separate interface modules.
 """
 
 import os
+import socket
 import sys
 
 _DEFAULT_LAUNCHER_VERSION_SPEC = ">=0.0.0"
@@ -202,6 +203,7 @@ class BaseLauncher:
         self._output_threads = []
         self._percent_used = None  # Logging state
         self._logging_finalized = False  # Flag to prevent duplicate logging
+        self._checkpoint_server_socket: socket.socket | None = None
 
         # Initialize launcher by loading all required configuration and data
         # This performs three key initialization steps:
@@ -521,16 +523,18 @@ class BaseLauncher:
                 or str(self.params.get("session_uuid") or "")
                 or self._generate_session_uuid()
             )
-            session_name = session_sync_utils.master_sync(
+            sync_result = session_sync_utils.master_sync(
                 self.params, logger, fallback_name
             )
         elif role == "slave":
-            session_name = session_sync_utils.slave_sync(self.params, logger)
+            sync_result = session_sync_utils.slave_sync(self.params, logger)
         else:
             raise ValueError(
                 "session_sync_role must be 'master' or 'slave' when enabled"
             )
 
+        session_name = sync_result.session_name
+        self._checkpoint_server_socket = sync_result.checkpoint_server
         self.session_uuid = session_name
         self.params["session_uuid"] = session_name
         logging.info(
@@ -1412,6 +1416,7 @@ class BaseLauncher:
                         module_success=module_ok,
                         logger=logging.getLogger(__name__),
                         next_step=_next_step_name(entry_index),
+                        checkpoint_server=self._checkpoint_server_socket,
                     )
                     ok = outcome.effective_success
                 except Exception as exc:
@@ -2104,6 +2109,16 @@ class BaseLauncher:
                     proc.kill()
             except Exception as e:
                 logging.error(f"Error terminating process: {e}")
+        checkpoint_server = self._checkpoint_server_socket
+        self._checkpoint_server_socket = None
+        if checkpoint_server is not None:
+            try:
+                checkpoint_server.close()
+            except OSError as exc:
+                logging.warning(
+                    "Could not close checkpoint synchronization socket: %s",
+                    exc,
+                )
         # Tests expect None return
         return None
 

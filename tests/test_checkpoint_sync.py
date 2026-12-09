@@ -511,6 +511,68 @@ def test_tcp_slave_can_start_before_master_and_both_receive_results():
     assert results["slave"].reports["slave"].status == "failure"
 
 
+def test_reserved_master_socket_is_reused_across_checkpoints():
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+    defaults = {"timeout_seconds": 3, "retry_interval_seconds": 0.02}
+    master_params = _params(
+        session_sync_role="master",
+        session_sync_bind_host="127.0.0.1",
+        session_sync_checkpoint_port=port,
+    )
+    slave_params = _params(
+        session_sync_role="slave",
+        session_sync_master_host="127.0.0.1",
+        session_sync_checkpoint_port=port,
+    )
+
+    try:
+        for checkpoint_id in ("first", "second"):
+            results = {}
+            master_thread = _thread_call(
+                results,
+                "master",
+                lambda checkpoint_id=checkpoint_id: checkpoint_sync.synchronize_checkpoint(
+                    {
+                        **_settings("master", coordination="tcp"),
+                        "checkpoint_id": checkpoint_id,
+                    },
+                    defaults=defaults,
+                    launcher_params=master_params,
+                    module_path="master-module",
+                    module_success=True,
+                    logger=LOGGER,
+                    checkpoint_server=server,
+                ),
+            )
+            slave_thread = _thread_call(
+                results,
+                "slave",
+                lambda checkpoint_id=checkpoint_id: checkpoint_sync.synchronize_checkpoint(
+                    {
+                        **_settings("slave", coordination="tcp"),
+                        "checkpoint_id": checkpoint_id,
+                    },
+                    defaults=defaults,
+                    launcher_params=slave_params,
+                    module_path="slave-module",
+                    module_success=True,
+                    logger=LOGGER,
+                ),
+            )
+            master_thread.join(5)
+            slave_thread.join(5)
+
+            assert not isinstance(results["master"], Exception), results["master"]
+            assert not isinstance(results["slave"], Exception), results["slave"]
+            assert results["master"].checkpoint_success is True
+            assert results["slave"].checkpoint_success is True
+            assert server.fileno() >= 0
+    finally:
+        server.close()
+
+
 def test_tcp_master_override_releases_connected_slave_with_incomplete_outcome(
     tmp_path,
 ):

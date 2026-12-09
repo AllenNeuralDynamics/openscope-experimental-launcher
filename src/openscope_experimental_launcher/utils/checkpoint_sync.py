@@ -746,6 +746,7 @@ def synchronize_checkpoint(
     logger: logging.Logger,
     next_step: str | None = None,
     continue_prompt: Callable[[str, tuple[str, ...]], bool] | None = None,
+    checkpoint_server: socket.socket | None = None,
 ) -> CheckpointOutcome:
     """Publish a module result and wait for every checkpoint participant."""
     config = CheckpointConfig.resolve(
@@ -772,7 +773,13 @@ def synchronize_checkpoint(
     )
     if config.uses_tcp:
         result = _synchronize_tcp(
-            config, report, logger, prompt, release_prompt, next_step
+            config,
+            report,
+            logger,
+            prompt,
+            release_prompt,
+            next_step,
+            checkpoint_server,
         )
     else:
         result = _synchronize_filesystem(
@@ -920,6 +927,7 @@ def _synchronize_tcp(
     continue_prompt: Callable[[str, tuple[str, ...]], bool] | None,
     release_continue_prompt: Callable[[str, tuple[str, ...]], bool] | None,
     next_step: str | None,
+    checkpoint_server: socket.socket | None,
 ) -> _SynchronizationResult:
     if config.role == "master":
         return _tcp_master(
@@ -929,6 +937,7 @@ def _synchronize_tcp(
             continue_prompt,
             release_continue_prompt,
             next_step,
+            checkpoint_server,
         )
     return _tcp_slave(config, report, logger, continue_prompt, next_step)
 
@@ -940,14 +949,22 @@ def _tcp_master(
     continue_prompt: Callable[[str, tuple[str, ...]], bool] | None,
     release_continue_prompt: Callable[[str, tuple[str, ...]], bool] | None,
     next_step: str | None,
+    checkpoint_server: socket.socket | None,
 ) -> _SynchronizationResult:
     assert config.port is not None
     results = {config.participant_id: report}
     channels: dict[str, JsonChannel] = {}
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    owns_server = checkpoint_server is None
+    server = checkpoint_server or socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if owns_server:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
-        server.bind((config.bind_host, config.port))
+        if owns_server:
+            server.bind((config.bind_host, config.port))
+        elif server.getsockname()[1] != config.port:
+            raise CheckpointConfigurationError(
+                "Reserved checkpoint socket port does not match checkpoint configuration"
+            )
         server.listen(max(len(config.expected_participants) - 1, 1))
         deadline = time.monotonic() + config.timeout_seconds
         progress = _WaitProgress(config, logger, continue_prompt, next_step)
@@ -1044,7 +1061,8 @@ def _tcp_master(
     finally:
         for channel in channels.values():
             channel.close()
-        server.close()
+        if owns_server:
+            server.close()
 
 
 def _complete_tcp_master(

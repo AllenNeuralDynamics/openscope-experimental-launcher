@@ -82,9 +82,19 @@ def test_session_sync_master_slave_handshake(tmp_path):
         thread.join(timeout=10)
     master_thread.join(timeout=10)
 
-    assert results["session-sync-master"] == shared_session
-    assert results["session-sync-slave-0"] == shared_session
-    assert results["session-sync-slave-1"] == shared_session
+    master_result = results["session-sync-master"]
+    slave_results = [
+        results["session-sync-slave-0"],
+        results["session-sync-slave-1"],
+    ]
+    assert master_result.session_name == shared_session
+    assert all(result.session_name == shared_session for result in slave_results)
+    assert all(
+        result.checkpoint_port == master_result.checkpoint_port
+        for result in slave_results
+    )
+    assert master_result.checkpoint_server.getsockname()[1] == master_result.checkpoint_port
+    master_result.checkpoint_server.close()
 
 
 def test_session_sync_exchanges_and_stores_validated_checkpoint_plan():
@@ -148,12 +158,47 @@ def test_session_sync_exchanges_and_stores_validated_checkpoint_plan():
     master_thread.join(5)
     slave_thread.join(5)
 
-    assert results == {"master": shared_session, "slave": shared_session}
+    master_result = results["master"]
+    slave_result = results["slave"]
+    assert master_result.session_name == shared_session
+    assert slave_result.session_name == shared_session
+    assert master_result.checkpoint_port == slave_result.checkpoint_port
+    assert master_params["session_sync_checkpoint_port"] == master_result.checkpoint_port
+    assert slave_params["session_sync_checkpoint_port"] == master_result.checkpoint_port
     assert master_params["_synchronization_participants"] == ["behavior", "ophys"]
     assert slave_params["_synchronization_participants"] == ["behavior", "ophys"]
     assert master_params["_validated_synchronization_plan"]["checkpoints"] == {
         "ready": ["behavior", "ophys"]
     }
+    master_result.checkpoint_server.close()
+
+
+def test_active_cohorts_reserve_distinct_checkpoint_ports():
+    config = session_sync_utils.MasterConfig(
+        bind_host="127.0.0.1",
+        port=_reserve_port(),
+        expected_slaves=1,
+        timeout=1,
+        ack_timeout=1,
+        key_param="subject_id",
+        explicit_key=None,
+        name_param=None,
+        explicit_name=None,
+        node_name="master",
+    )
+    first_server, first_port = session_sync_utils._reserve_checkpoint_server(
+        config, {}, logging.getLogger(__name__)
+    )
+    try:
+        second_server, second_port = session_sync_utils._reserve_checkpoint_server(
+            config, {}, logging.getLogger(__name__)
+        )
+        try:
+            assert second_port != first_port
+        finally:
+            second_server.close()
+    finally:
+        first_server.close()
 
 
 def test_session_sync_rejects_checkpoint_order_cycle():
@@ -236,7 +281,10 @@ def test_base_launcher_session_sync_master(monkeypatch, tmp_path):
 
     def fake_master_sync(params, logger, default_name):
         captured["default"] = default_name
-        return "shared-master"
+        return session_sync_utils.SessionSyncResult(
+            session_name="shared-master",
+            checkpoint_port=50002,
+        )
 
     monkeypatch.setattr(session_sync_utils, "master_sync", fake_master_sync)
 
@@ -265,7 +313,14 @@ def test_base_launcher_session_sync_slave(monkeypatch, tmp_path):
         },
     )
 
-    monkeypatch.setattr(session_sync_utils, "slave_sync", lambda params, logger: "shared-slave")
+    monkeypatch.setattr(
+        session_sync_utils,
+        "slave_sync",
+        lambda params, logger: session_sync_utils.SessionSyncResult(
+            session_name="shared-slave",
+            checkpoint_port=50002,
+        ),
+    )
 
     launcher = BaseLauncher(param_file=str(param_file), rig_config_path=str(rig_cfg))
     launcher._maybe_synchronize_session_name()
@@ -273,6 +328,24 @@ def test_base_launcher_session_sync_slave(monkeypatch, tmp_path):
     assert launcher.session_uuid == "shared-slave"
     folder = launcher.determine_output_session_folder()
     assert folder.endswith("shared-slave")
+
+
+def test_base_launcher_stop_releases_checkpoint_port(tmp_path):
+    rig_cfg = tmp_path / "rig.toml"
+    _write_rig_config(rig_cfg, (tmp_path / "data").as_posix())
+    launcher = BaseLauncher(rig_config_path=str(rig_cfg))
+    checkpoint_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    checkpoint_server.bind(("127.0.0.1", 0))
+    checkpoint_port = checkpoint_server.getsockname()[1]
+    launcher._checkpoint_server_socket = checkpoint_server
+
+    launcher.stop()
+
+    replacement = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        replacement.bind(("127.0.0.1", checkpoint_port))
+    finally:
+        replacement.close()
 
 
 def test_checkpoint_pipeline_requires_startup_session_sync(tmp_path):
