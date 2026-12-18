@@ -35,6 +35,52 @@ def _launcher(tmp_path: Path, monkeypatch, pipeline) -> BaseLauncher:
     return launcher
 
 
+def test_bypass_offered_with_checkpoints_and_strips_them(tmp_path, monkeypatch):
+    """Operator bypass is available despite checkpoints; bypassing removes them."""
+    pipeline = [
+        {
+            "module_type": "launcher_module",
+            "module_path": "alpha",
+            "synchronization": {"checkpoint_id": "cp-a"},
+        }
+    ]
+    launcher = _launcher(tmp_path, monkeypatch, pipeline)
+    launcher.params.update(
+        {
+            "session_sync_role": "master",
+            "session_sync_port": 50321,
+            "participant_id": "behavior",
+            "synchronization_defaults": {
+                "coordination": "tcp",
+                "expected_participants": ["behavior", "cameras"],
+                "timeout_seconds": 5,
+            },
+        }
+    )
+
+    monkeypatch.setattr(
+        "openscope_experimental_launcher.launchers.base_launcher."
+        "param_utils.get_user_input",
+        lambda *a, **k: "b",
+    )
+
+    def no_sync(*_a, **_k):
+        raise AssertionError("session sync must not run after bypass")
+
+    monkeypatch.setattr(
+        "openscope_experimental_launcher.launchers.base_launcher."
+        "session_sync_utils.master_sync",
+        no_sync,
+    )
+
+    launcher._maybe_synchronize_session_name()
+
+    entry = launcher.params["pre_acquisition_pipeline"][0]
+    assert "synchronization" not in entry
+    assert "synchronization_defaults" not in launcher.params
+    assert launcher.params["session_uuid"]
+
+
 def _install_modules(monkeypatch, results):
     original_import = __import__(
         "openscope_experimental_launcher.launchers.base_launcher",

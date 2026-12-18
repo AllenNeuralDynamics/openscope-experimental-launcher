@@ -97,11 +97,14 @@ def start_launcher_processes(
         if user_id:
             command.extend(("--user_id", user_id))
         if os.name == "nt":
+            # Pass arguments individually so Popen quotes them exactly
+            # once; pre-joining with list2cmdline double-escapes values
+            # containing spaces (e.g. user names).
             command = [
                 os.environ.get("COMSPEC", "cmd.exe"),
                 "/d",
                 "/k",
-                subprocess.list2cmdline(command),
+                *command,
             ]
         child_environment = os.environ.copy()
         try:

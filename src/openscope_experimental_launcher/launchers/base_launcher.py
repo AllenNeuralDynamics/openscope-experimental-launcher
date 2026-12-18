@@ -456,6 +456,41 @@ class BaseLauncher:
             if isinstance(expanded, (str, int, float)):
                 context[key] = str(expanded)
 
+    def _disable_pipeline_checkpoints(self) -> None:
+        """Strip synchronization checkpoints so a bypassed run proceeds solo.
+
+        A run that bypassed session sync has no partners to coordinate
+        with, so leaving checkpoints active would only block modules
+        until timeout.
+        """
+        removed = []
+        for stage_name in (
+            "pre_acquisition_pipeline",
+            "post_acquisition_pipeline",
+        ):
+            pipeline = self.params.get(stage_name) or []
+            if not isinstance(pipeline, list):
+                continue
+            for entry in pipeline:
+                if isinstance(entry, dict) and entry.get("synchronization"):
+                    sync = entry.pop("synchronization")
+                    checkpoint_id = (
+                        sync.get("checkpoint_id")
+                        if isinstance(sync, dict)
+                        else None
+                    )
+                    removed.append(
+                        f"{stage_name}:{entry.get('module_path')}"
+                        + (f" ({checkpoint_id})" if checkpoint_id else "")
+                    )
+        self.params.pop("synchronization_defaults", None)
+        if removed:
+            logging.warning(
+                "Session sync bypassed: disabled pipeline synchronization "
+                "checkpoints for this run: %s",
+                ", ".join(removed),
+            )
+
     def _maybe_synchronize_session_name(self) -> None:
         """Launch master/slave session sync before folders/logging are created."""
 
@@ -480,12 +515,6 @@ class BaseLauncher:
             return
 
         allow_bypass = bool(self.params.get("session_sync_allow_bypass", True))
-        if local_checkpoint_plan.checkpoints and allow_bypass:
-            logging.info(
-                "Session sync bypass is disabled because synchronization checkpoints "
-                "require startup plan validation."
-            )
-            allow_bypass = False
         bypass_prompt = str(
             self.params.get(
                 "session_sync_bypass_prompt",
@@ -506,6 +535,8 @@ class BaseLauncher:
                     )
                     self.session_uuid = session_name
                     self.params["session_uuid"] = session_name
+                    if local_checkpoint_plan.checkpoints:
+                        self._disable_pipeline_checkpoints()
                     logging.warning(
                         "Session sync bypassed by operator input; continuing without sync using session '%s'.",
                         session_name,

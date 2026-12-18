@@ -47,14 +47,12 @@ def test_start_launcher_processes_starts_all_without_waiting(
 
     assert len(processes) == 2
     assert all(call[0][1:3] == ["/d", "/k"] for call in calls)
-    assert [call[0][3] for call in calls] == [
-        params_gui.subprocess.list2cmdline(
-            [
-                str(params_gui._console_python_executable()),
-                str(script.resolve()),
-                str(path.resolve()),
-            ]
-        )
+    assert [call[0][3:] for call in calls] == [
+        [
+            str(params_gui._console_python_executable()),
+            str(script.resolve()),
+            str(path.resolve()),
+        ]
         for path in param_files
     ]
     assert all(call[1]["cwd"] == str(tmp_path) for call in calls)
@@ -116,20 +114,20 @@ def test_start_launcher_processes_forwards_identity(tmp_path, monkeypatch):
         [param_file],
         script,
         subject_id="123456",
-        user_id="operator.name",
+        user_id="Andrew Shelton",
     )
 
-    assert calls[0][0][3] == params_gui.subprocess.list2cmdline(
-        [
-            str(params_gui._console_python_executable()),
-            str(script.resolve()),
-            str(param_file.resolve()),
-            "--subject_id",
-            "123456",
-            "--user_id",
-            "operator.name",
-        ]
-    )
+    # Each argument must remain a single list element (no re-joining),
+    # so values with spaces survive quoting exactly once.
+    assert calls[0][0][3:] == [
+        str(params_gui._console_python_executable()),
+        str(script.resolve()),
+        str(param_file.resolve()),
+        "--subject_id",
+        "123456",
+        "--user_id",
+        "Andrew Shelton",
+    ]
 
 
 def test_console_python_replaces_pythonw(tmp_path, monkeypatch):
