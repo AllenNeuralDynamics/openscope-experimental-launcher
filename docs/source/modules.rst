@@ -171,10 +171,26 @@ Post-Acquisition Modules
     Requires ``session_dir`` (point it at ``{output_session_folder}``), plus ``network_dir`` and ``backup_dir``. Other
     knobs include ``include_patterns``, ``exclude_patterns``, ``skip_completed``, ``checksum_algo``, and ``max_retries``;
     all support placeholder expansion.
-- **session_creator**: Builds standards-compliant ``session.json`` metadata, typically using AIND schema helpers.
+- **slap2_uploader**: When ``automatic_upload`` is true, generates current AIND metadata for ``upload_session_dir`` and asks
+    the transfer service to accept one upload request. Its record is written to ``launcher_metadata/upload.log`` under that
+    session root. A successful module result means dispatch was accepted; it does not mean transfer or downstream processing
+    has finished, and the module does not poll ongoing status.
+
+    The uploader deliberately does not inspect launcher end state, archiver manifests, or synchronization results. Pipeline
+    ordering and failure policies determine whether it runs, allowing an operator-approved continuation to use the same upload
+    module. ``session_dir`` and then ``output_session_folder`` are compatibility fallbacks when ``upload_session_dir`` is absent.
+
+    ``upload_transfer_settings`` is an optional mapping or JSON file path passed
+    to the supported ``slap2_onprem_handling`` upload API. Relative paths resolve
+    from the original parameter-pack directory. Partial settings are merged over
+    packaged defaults and can configure generic Code Ocean capsule/pipeline
+    ``run_params``, monitor fields, and ``capture_settings``. ``upload_script_args``
+    forwards open-ended ``upload_session`` keyword arguments such as ``dry_run``,
+    ``test_upload``, ``validate_request``, and ``user_email`` while protecting
+    launcher-owned arguments. A module-level ``user_email`` remains supported for
+    compatibility, or the upload API can rely on ``AIND_TRANSFER_USER_EMAIL``.
+    The launcher deliberately does not duplicate downstream schemas.
 - **stimulus_table_predictive_processing**: Normalizes Predictive Processing stimulus tables for downstream analysis.
-- **session_enhancer_bonsai**, **session_enhancer_predictive_processing**, **session_enhancer_slap2**: Enrich session metadata
-    with workflow-specific fields after acquisition.
 - **mouse_weight_post_prompt**: Mirrors the pre prompt to capture the animal's weight after the run.
 - **experiment_notes_post_prompt**: Legacy notes prompt retained for compatibility; the ``experiment_notes_editor`` /
     ``experiment_notes_finalize`` pair is now the recommended workflow.
@@ -188,7 +204,7 @@ Add your module filename (without `.py`) to the appropriate list:
 
      {
          "pre_acquisition_pipeline": ["mouse_weight_pre_prompt"],
-         "post_acquisition_pipeline": ["session_creator", "analysis_post_step"]
+         "post_acquisition_pipeline": ["experiment_notes_finalize", "analysis_post_step"]
      }
 
 Testing Modules
@@ -271,6 +287,79 @@ Each element of ``pre_acquisition_pipeline`` or ``post_acquisition_pipeline`` ca
 Field semantics and placeholder expansion rules are summarized in :doc:`parameter_files`; refer there for a comprehensive
 reference and additional examples.
 
+.. _cross-launcher-checkpoints:
+
+Cross-Launcher Checkpoints
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+Add ``synchronization`` to an object-form entry when all participating launchers must finish that step before any of them
+continues. Each launcher publishes the module's success or failure, waits for every expected participant to publish a terminal
+result, and only then applies its existing ``on_failure`` policy.
+
+.. code-block:: json
+
+     {
+         "participant_id": "slap2",
+         "synchronization_defaults": {
+             "coordination": "//allen/scratch/OpenScope/checkpoints",
+             "expected_participants": ["slap2", "behavior", "ophys"],
+             "timeout_seconds": 86400,
+             "retry_interval_seconds": 60,
+             "on_partner_failure": "fail",
+             "prompt_to_continue": true
+         },
+         "post_acquisition_pipeline": [
+             {
+                 "module_type": "launcher_module",
+                 "module_path": "session_archiver",
+                 "on_failure": "abort",
+                 "synchronization": {
+                     "checkpoint_id": "archive_complete"
+                 }
+             }
+         ]
+     }
+
+``participant_id`` is defined once per launcher. ``expected_participants`` defaults to every named launcher in the startup
+session-sync handshake, but can be overridden for a checkpoint that involves only a subset. A synchronized module normally
+needs only a ``checkpoint_id``; other module-level values override ``synchronization_defaults``.
+
+Synchronization fields:
+
+* ``coordination`` — ``"tcp"`` or a shared directory visible to every launcher.
+* ``checkpoint_id`` — unique identifier for this logical rendezvous within the session.
+* ``expected_participants`` — identical participant list on each launcher declaring this checkpoint.
+* ``prompt_to_continue`` — when true in an interactive Windows terminal, pressing ``C`` and confirming allows only that launcher
+    to stop waiting for missing participants. The published module result is retained, missing participants are not marked
+    successful, local module failures remain failures, and the decision is appended to
+    ``launcher_metadata/synchronization_overrides.jsonl``. The waiting display and confirmation identify the next module (or
+    acquisition/pipeline completion) that will run if continuation is confirmed.
+
+Optional fields override top-level ``synchronization_defaults``. Built-in defaults are 86,400 seconds for
+``timeout_seconds``, 60 seconds for ``retry_interval_seconds``, and ``"fail"`` for ``on_partner_failure``.
+``on_partner_failure`` may be ``"fail"`` or ``"continue"`` and is interpreted locally; all launchers still wait for all
+participants even when one reports failure. A launcher's own module failure always remains a failure.
+
+The checkpoint name is independent of ``module_path``. For example, one launcher may declare ``postprocessing_ready`` after
+``handoff_to_analysis`` while another declares it after ``data_postprocessing``. Both wait at the named rendezvous even though
+the module names and pipeline positions differ.
+
+Before normal launcher activity, the existing session-sync handshake exchanges every launcher's ordered checkpoint plan. It
+rejects duplicate identities, unknown or missing participants, inconsistent settings, duplicate checkpoint IDs, TCP checkpoints
+without exactly one participating master, and cyclic ordering such as ``chk1 -> chk2`` on one launcher and ``chk2 -> chk1`` on
+another. Checkpoint-enabled launches therefore require ``session_sync_role`` and cannot bypass the startup handshake.
+
+Filesystem coordination stores one compact, atomically replaced JSON report per participant beneath
+``<coordination>/<session_uuid>/<checkpoint_id>``. TCP coordination reuses ``session_sync_role``, host, and port settings by
+default; ``role``, ``master_host``, ``bind_host``, and ``port`` may be overridden inside ``synchronization``. The master listens
+continuously while it is waiting at that checkpoint; slaves retry connections at ``retry_interval_seconds``. A slave that
+reaches a later checkpoint early retries when the master is still serving another checkpoint. Accepted reports remain valid if
+their TCP channel closes. TCP checkpoints are intentionally in-memory and require the checkpoint master process to remain
+running until release.
+
+Waiting output reports the checkpoint, elapsed time, status-check count, checked-in participants, and pending participants.
+Interactive output refreshes one line; durable logs are emitted when status changes or at a longer heartbeat interval to avoid
+log flooding.
+
 Example Complete Snippet:
 
 .. code-block:: json
@@ -302,9 +391,14 @@ Example Complete Snippet:
 
 Validation & Failure Behavior
 -----------------------------
+* Before acquisition, the launcher validates every pre- and post-acquisition entry. Packaged ``launcher_module`` names must be
+    installed, ``script_module`` paths must exist in the configured repository, module paths must be nonempty, and module types
+    must be recognized. All configuration errors are reported together so a missing post-acquisition module is not discovered
+    after data collection.
 * Unknown ``{rig_param:<key>}`` placeholders raise a ``RuntimeError`` before execution.
 * Missing ``output_session_folder`` during expansion leads to unexpanded ``{session_folder}``. Ensure you run through the launcher lifecycle.
-* Any module failure is logged; pipeline continues unless critical semantics are enforced externally.
+* Any module failure is logged. ``on_failure`` controls whether the pipeline continues, aborts, or prompts after an optional
+    synchronization checkpoint has completed.
 
 Design Tips
 -----------

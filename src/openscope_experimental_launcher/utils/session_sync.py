@@ -10,6 +10,12 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from . import checkpoint_plan
+
+
+DEFAULT_CHECKPOINT_PORT_START = 50001
+DEFAULT_CHECKPOINT_PORT_END = 50099
+
 
 class JsonChannel:
     """Exchange newline-delimited JSON payloads on a socket."""
@@ -68,11 +74,18 @@ class SlaveConfig:
     node_name: str
 
 
+@dataclass
+class SessionSyncResult:
+    session_name: str
+    checkpoint_port: int
+    checkpoint_server: socket.socket | None = None
+
+
 def master_sync(
     params: Dict[str, Any],
     logger: logging.Logger,
     default_session_name: Optional[str] = None,
-) -> str:
+) -> SessionSyncResult:
     """Run the master side of the session sync protocol."""
 
     config = _extract_master_config(params)
@@ -94,16 +107,53 @@ def master_sync(
     )
 
     channels = _await_slaves(config, session_key, logger)
+    checkpoint_server: socket.socket | None = None
     try:
-        _broadcast_session_name(channels, session_key, session_name, config, logger)
+        try:
+            local_plan = checkpoint_plan.collect_participant_plan(params)
+            validated_plan = checkpoint_plan.validate_checkpoint_plans(
+                [local_plan]
+                + [
+                    checkpoint_plan.ParticipantPlan.from_mapping(entry["plan"])
+                    for entry in channels
+                ]
+            )
+        except Exception as exc:
+            for entry in channels:
+                _safe_send(
+                    entry["channel"],
+                    {"status": "error", "reason": f"checkpoint_plan: {exc}"},
+                )
+            raise
+        checkpoint_server, checkpoint_port = _reserve_checkpoint_server(
+            config, params, logger
+        )
+        params["session_sync_checkpoint_port"] = checkpoint_port
+        _store_validated_plan(params, validated_plan)
+        _broadcast_session_name(
+            channels,
+            session_key,
+            session_name,
+            checkpoint_port,
+            config,
+            validated_plan,
+            logger,
+        )
+        return SessionSyncResult(
+            session_name=str(session_name),
+            checkpoint_port=checkpoint_port,
+            checkpoint_server=checkpoint_server,
+        )
+    except Exception:
+        if checkpoint_server is not None:
+            checkpoint_server.close()
+        raise
     finally:
         for entry in channels:
             entry["channel"].close()
 
-    return session_name
 
-
-def slave_sync(params: Dict[str, Any], logger: logging.Logger) -> str:
+def slave_sync(params: Dict[str, Any], logger: logging.Logger) -> SessionSyncResult:
     """Run the slave side of the session sync protocol."""
 
     config = _extract_slave_config(params)
@@ -121,30 +171,43 @@ def slave_sync(params: Dict[str, Any], logger: logging.Logger) -> str:
         raise TimeoutError("Unable to connect to session sync master before timeout")
 
     try:
+        local_plan = checkpoint_plan.collect_participant_plan(params)
         channel.send(
             {
                 "session_key": session_key,
                 "state": "ready",
                 "role": "slave",
                 "node_name": config.node_name,
+                "checkpoint_plan": local_plan.to_dict(),
             }
         )
 
         announcement = channel.receive(config.ack_timeout)
         if announcement.get("status") != "announce":
-            raise RuntimeError("Session sync master returned unexpected payload")
+            reason = announcement.get("reason") or "unexpected payload"
+            raise RuntimeError(f"Session sync master rejected startup: {reason}")
         if announcement.get("session_key") != session_key:
             raise RuntimeError("Session sync master announced mismatched session key")
 
         session_name = announcement.get("session_name")
         if not session_name:
             raise RuntimeError("Session sync master did not provide a session name")
+        checkpoint_port = _checkpoint_port_from_announcement(announcement)
+        raw_validated_plan = announcement.get("checkpoint_plan")
+        if not isinstance(raw_validated_plan, dict):
+            raise RuntimeError("Session sync master did not provide a checkpoint plan")
+        validated_plan = checkpoint_plan.ValidatedCheckpointPlan.from_mapping(
+            raw_validated_plan
+        )
+        params["session_sync_checkpoint_port"] = checkpoint_port
+        _store_validated_plan(params, validated_plan)
 
         channel.send(
             {
                 "status": "ack",
                 "session_name": session_name,
                 "node_name": config.node_name,
+                "checkpoint_port": checkpoint_port,
             }
         )
 
@@ -157,7 +220,10 @@ def slave_sync(params: Dict[str, Any], logger: logging.Logger) -> str:
             config.node_name,
             session_name,
         )
-        return str(session_name)
+        return SessionSyncResult(
+            session_name=str(session_name),
+            checkpoint_port=checkpoint_port,
+        )
     finally:
         channel.close()
 
@@ -190,6 +256,64 @@ def _resolve_session_name(
     if candidate:
         return str(candidate)
     return None
+
+
+def _reserve_checkpoint_server(
+    config: MasterConfig,
+    params: Dict[str, Any],
+    logger: logging.Logger,
+) -> tuple[socket.socket, int]:
+    explicit_port = params.get("session_sync_checkpoint_port")
+    if explicit_port is not None and int(explicit_port) != config.port:
+        candidate_ports = (int(explicit_port),)
+    else:
+        candidate_ports = tuple(
+            port
+            for port in range(
+                DEFAULT_CHECKPOINT_PORT_START,
+                DEFAULT_CHECKPOINT_PORT_END + 1,
+            )
+            if port != config.port
+        )
+
+    for port in candidate_ports:
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                server.setsockopt(
+                    socket.SOL_SOCKET,
+                    socket.SO_EXCLUSIVEADDRUSE,
+                    1,
+                )
+            server.bind((config.bind_host, port))
+        except OSError:
+            server.close()
+            if explicit_port is not None and int(explicit_port) != config.port:
+                raise
+            continue
+        logger.info(
+            "Reserved checkpoint synchronization port %d for this session",
+            port,
+        )
+        return server, port
+
+    raise OSError(
+        "No checkpoint synchronization port is available in the default "
+        f"range {DEFAULT_CHECKPOINT_PORT_START}-{DEFAULT_CHECKPOINT_PORT_END}"
+    )
+
+
+def _checkpoint_port_from_announcement(announcement: Dict[str, Any]) -> int:
+    raw_port = announcement.get("checkpoint_port")
+    try:
+        port = int(raw_port)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(
+            "Session sync master did not provide a valid checkpoint port"
+        ) from exc
+    if not 1 <= port <= 65535:
+        raise RuntimeError("Session sync master provided an invalid checkpoint port")
+    return port
 
 
 def _extract_master_config(params: Dict[str, Any]) -> MasterConfig:
@@ -309,7 +433,16 @@ def _await_slaves(
                 continue
 
             logger.info("Session sync slave %s connected from %s", node_name, addr)
-            channels.append({"channel": channel, "node": node_name})
+            raw_plan = payload.get("checkpoint_plan")
+            if not isinstance(raw_plan, dict):
+                logger.warning(
+                    "Session sync slave %s omitted checkpoint plan; rejecting connection",
+                    node_name,
+                )
+                _safe_send(channel, {"status": "error", "reason": "missing_checkpoint_plan"})
+                channel.close()
+                continue
+            channels.append({"channel": channel, "node": node_name, "plan": raw_plan})
 
             if time.time() >= next_status and len(channels) < config.expected_slaves:
                 logger.warning(
@@ -328,7 +461,9 @@ def _broadcast_session_name(
     channels: List[Dict[str, Any]],
     session_key: str,
     session_name: str,
+    checkpoint_port: int,
     config: MasterConfig,
+    validated_plan: checkpoint_plan.ValidatedCheckpointPlan,
     logger: logging.Logger,
 ) -> None:
     announcement = {
@@ -337,6 +472,8 @@ def _broadcast_session_name(
         "session_name": session_name,
         "expected_slaves": config.expected_slaves,
         "master": config.node_name,
+        "checkpoint_port": checkpoint_port,
+        "checkpoint_plan": validated_plan.to_dict(),
     }
     for entry in channels:
         entry["channel"].send(announcement)
@@ -345,9 +482,14 @@ def _broadcast_session_name(
     try:
         for entry in channels:
             response = entry["channel"].receive(config.ack_timeout)
-            if response.get("status") != "ack" or response.get("session_name") != session_name:
+            if (
+                response.get("status") != "ack"
+                or response.get("session_name") != session_name
+                or response.get("checkpoint_port") != checkpoint_port
+            ):
                 raise RuntimeError(
-                    f"Session sync slave {entry['node']} failed to acknowledge session name"
+                    f"Session sync slave {entry['node']} failed to acknowledge "
+                    "the session name and checkpoint port"
                 )
             acknowledgements.append(entry["node"])
             logger.info(
@@ -404,3 +546,12 @@ def _safe_send(channel: JsonChannel, payload: Dict[str, Any]) -> None:
         channel.send(payload)
     except Exception:
         pass
+
+
+def _store_validated_plan(
+    params: Dict[str, Any],
+    plan: checkpoint_plan.ValidatedCheckpointPlan,
+) -> None:
+    """Expose validated startup facts to runtime checkpoint resolution."""
+    params["_synchronization_participants"] = list(plan.participants)
+    params["_validated_synchronization_plan"] = plan.to_dict()

@@ -24,6 +24,11 @@ Core Keys
    ``module_type``, ``module_path``, and ``module_parameters``. See :ref:`Pipeline Entry Schema <pipeline-entry-schema>`
    in :doc:`modules` for details.
 
+``participant_id`` / ``synchronization_defaults`` (optional)
+   Configure named cross-launcher checkpoints. Identity is declared once per launcher; module entries provide named rendezvous
+   points and may override participant subsets or policies. The startup session-sync handshake validates the complete checkpoint
+   graph before acquisition. See :ref:`Cross-Launcher Checkpoints <cross-launcher-checkpoints>` in :doc:`modules`.
+
 Placeholders
 ------------
 
@@ -46,7 +51,7 @@ Basic Example
           "RecordCameras": "{rig_param:RecordCameras}"
        },
        "pre_acquisition_pipeline": ["mouse_weight_pre_prompt"],
-       "post_acquisition_pipeline": ["session_creator"]
+          "post_acquisition_pipeline": ["experiment_notes_finalize"]
     }
 
 MATLAB Shared Engine Example
@@ -113,7 +118,75 @@ Launcher creates a timestamped session folder under ``output_root_folder`` conta
 * end_state.json
 * debug_state.json (only if crash)
 
-Post-acquisition tools (e.g. ``session_creator``) derive ``session.json`` from these.
+Post-acquisition tools use these files to finalize, archive, and upload the session.
+
+Automatic SLAP2 Upload
+----------------------
+
+The normal production entry relies on the rig's ``AIND_TRANSFER_USER_EMAIL``
+and the on-prem package's processing defaults:
+
+.. code-block:: json
+
+   {
+      "module_type": "launcher_module",
+      "module_path": "slap2_uploader",
+      "on_failure": "abort",
+      "module_parameters": {
+         "automatic_upload": true,
+         "upload_session_dir": "//server/archive/{subject_id}/{session_uuid}"
+      }
+   }
+
+Only experiment-specific overrides need to be included. They are passed to
+``slap2_onprem_handling`` rather than interpreted by the launcher:
+
+.. code-block:: json
+
+   {
+      "module_parameters": {
+         "automatic_upload": true,
+         "upload_script_args": {
+            "test_upload": true,
+            "validate_request": true,
+            "user_email": "operator@alleninstitute.org"
+         },
+         "upload_transfer_settings": {
+            "run_params": {
+               "named_parameters": {"peakth": 7}
+            },
+            "capture_settings": {
+               "custom_metadata": {"workflow": "online-upload"}
+            }
+         }
+      }
+   }
+
+``upload_script_args`` is an optional mapping of keyword arguments forwarded
+directly to ``slap2_onprem_handling.upload_slap2.upload_session``. This mapping
+is intentionally open-ended so arguments added by newer supported on-prem
+versions do not require launcher changes. It cannot override the launcher-owned
+``session_path``, ``subject_id``, ``session_datetime``, or
+``upload_transfer_settings`` arguments; unsupported keys are rejected by the
+installed on-prem function when called.
+Use ``dry_run`` for no-network request inspection, or combine ``test_upload``
+with ``validate_request`` to validate against the development service without
+creating a job. The legacy module-level ``user_email`` remains supported, but
+must not also appear in ``upload_script_args``.
+
+``upload_transfer_settings`` may instead be a JSON file path. Relative paths
+are resolved from the directory containing the original parameter pack. Its
+contents are partial overrides recursively merged over the on-prem package's
+defaults, and can select either a Code Ocean capsule or pipeline.
+
+Pipeline ordering and failure policy determine when this module runs. A strict
+workflow places it after a synchronized ``session_archiver`` configured with
+``"on_failure": "abort"``; an operator-controlled workflow may deliberately
+continue after an earlier failure. The uploader itself does not interpret
+acquisition or archiver status. The upload log is written to
+``launcher_metadata/upload.log`` in ``upload_session_dir``. Success means the
+transfer service accepted the job, not that transfer or Code Ocean processing
+has completed; no ongoing status is polled.
 
 Reference
 ---------

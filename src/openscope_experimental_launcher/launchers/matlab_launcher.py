@@ -17,15 +17,17 @@ class MatlabLauncher(BaseLauncher):
         super().__init__(*args, **kwargs)
         self._matlab_engine = None
         self._matlab_request = None
-    
+
     def _get_launcher_type_name(self) -> str:
         """Get the name of the launcher type for logging."""
         return "MATLAB"
-    
+
     def create_process(self):
         """Connect to the shared MATLAB engine and invoke the entry point."""
 
-        request = matlab_interface.build_launch_request(self.params, self.output_session_folder)
+        request = matlab_interface.build_launch_request(
+            self.params, self.output_session_folder
+        )
         if request is None:
             raise RuntimeError("Unable to prepare MATLAB launch request")
 
@@ -59,17 +61,21 @@ class MatlabLauncher(BaseLauncher):
             if process_engine is not None:
                 self._matlab_engine = process_engine
             matlab_interface.cleanup_engine(
-                self._matlab_engine,
-                getattr(self, "process", None)
+                self._matlab_engine, getattr(self, "process", None)
             )
         finally:
             self._matlab_engine = None
             self._matlab_request = None
         return result
 
-def run_from_params(param_file, *, log_level=None):
+
+def run_from_params(param_file, *, log_level=None, overrides=None):
     """
     Module-level entry point for the unified launcher wrapper.
     Calls MatlabLauncher.run_from_params.
     """
-    return MatlabLauncher.run_from_params(param_file, log_level=log_level)
+    return MatlabLauncher.run_from_params(
+        param_file,
+        log_level=log_level,
+        overrides=overrides,
+    )

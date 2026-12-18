@@ -59,15 +59,26 @@
         {
             "module_type": "launcher_module",
             "module_path": "session_archiver",
+            "on_failure": "abort",
             "module_parameters": {
                 "session_dir": "{output_session_folder}",
                 "network_dir": "\\\\allen\\aind\\scratch\\OpenScope\\Slap2\\Data\\{subject_id}\\{session_uuid}\\slap2",
                 "backup_dir": "C:\\BonsaiDataPredictiveProcessing\\Archive\\{subject_id}\\{session_uuid}\\slap2",
+                "archive_id": "slap2",
                 "routing_manifest": "{output_session_folder}\\launcher_metadata\\routing_manifest.json",
                 "remove_empty_dirs": false,
                 "skip_completed": true,
                 "max_retries": 3,
                 "copy_to_backup": false
+            }
+        },
+        {
+            "module_type": "launcher_module",
+            "module_path": "slap2_uploader",
+            "on_failure": "abort",
+            "module_parameters": {
+                "automatic_upload": true,
+                "upload_session_dir": "\\\\allen\\aind\\scratch\\OpenScope\\Slap2\\Data\\{subject_id}\\{session_uuid}"
             }
         }
     ],
